@@ -185,7 +185,9 @@ final class Store: ObservableObject {
     @Published var captureNotice = ""
     private let saveGeneration = SaveGeneration()
     private(set) var storageCallbackGeneration = 0
-    let persistenceQueue = DispatchQueue(label: "openpaste.persistence", qos: .utility)
+    // Loads and saves create many autoreleased objects (file attributes, URLs). Without a pool per task they live until the
+    // queue goes idle, which a slow iCloud folder with back-to-back saves and polls may never let happen (issue #33).
+    let persistenceQueue = DispatchQueue(label: "openpaste.persistence", qos: .utility, autoreleaseFrequency: .workItem)
     let captureQueue = DispatchQueue(label: "openpaste.image-capture", qos: .userInitiated)
     private var captureGeneration = 0
     private var pendingImages: [Int: PendingImageCapture] = [:]
@@ -199,7 +201,13 @@ final class Store: ObservableObject {
     @Published var directoryStatus = ""
     @Published var directoryProgress = ImportProgress(phase: "", completed: 0, total: 0)
     var syncBaseline = DataDirectory.baseline(Archive())
-    var syncStamp = ""
+    /// The other devices' manifest stamp whose content `syncBaseline` already includes; nil when unknown.
+    var syncStamp: String?
+    /// Persistence queue only: this device's manifest entry whose content the main thread already has, so a save may
+    /// replace it without reading it back. Unknown (nil) after any write of merged content the main thread has not taken.
+    var ownManifestKnown: (root: URL, entry: String?)?
+    /// Automatic reads of a synchronized folder (poll, failed-load retry) wait longer after each failure.
+    var syncBackoff = SyncRetryBackoff()
     var initialDirectoryLoadFailed = false
     private var storageRetryInFlight = false
     // Recording stays paused after a failed save, and only a save can clear that pause. Retry on a
@@ -485,6 +493,11 @@ final class Store: ObservableObject {
         }
     }
     private var cleanupGate = BlobCleanupGate()
+    /// Persistence queue only: whether this device's manifest is still the one whose content the main thread has.
+    func ownManifestUnchanged(_ entries: [String: String], folder: URL, device: String) -> Bool {
+        guard let known = ownManifestKnown, known.root == folder else { return false }
+        return entries[DataDirectory.manifestName(device: device)] == known.entry
+    }
     /// Link titles are applied to memory only; they are written by the next save, by `flush`, or after this delay.
     var linkTitleSaveDelay: TimeInterval = 30
     private(set) var hasUnsavedLinkTitles = false
@@ -510,6 +523,7 @@ final class Store: ObservableObject {
         if cloud { syncBaseline = DataDirectory.changes(snapshot, from: syncBaseline) }
         let baseline = syncBaseline
         let device = cloud ? deviceIDForPersistence() : ""
+        let expectedRemote = syncStamp
         let mutation = directoryMutation
         let generation = saveGeneration.next()
         let gate = saveGeneration
@@ -517,12 +531,29 @@ final class Store: ObservableObject {
         persistenceQueue.async { [weak self] in
             guard gate.isCurrent(generation) else { return }
             var savedBaseline: SyncSnapshot?
+            var confirmedRemote: String?
+            var mergedOwnEntry: String?
             do {
                 if cloud {
                     try DataDirectory.cache(baseline, root: folder)
-                    let merged = DataDirectory.merge(try DataDirectory.load(folder), DataDirectory.changes(snapshot, from: baseline))
-                    try DataDirectory.write(merged, root: folder, device: device)
-                    savedBaseline = merged
+                    let before = try DataDirectory.stampEntries(folder)
+                    let remoteBefore = DataDirectory.remoteStamp(before, device: device)
+                    // Reading every manifest and attachment back is only needed when something on disk is newer than the
+                    // baseline: another device wrote, or this device's own manifest is not the one this process knows.
+                    let current = expectedRemote == remoteBefore && self?.ownManifestUnchanged(before, folder: folder, device: device) == true
+                    let written = current ? baseline : DataDirectory.merge(try DataDirectory.load(folder), DataDirectory.changes(snapshot, from: baseline))
+                    try DataDirectory.write(written, root: folder, device: device)
+                    let ownEntry = DataDirectory.ownStampEntry(folder, device: device)
+                    if current {
+                        self?.ownManifestKnown = (folder, ownEntry)
+                    } else {
+                        // Merged content is known only once the main thread takes it.
+                        self?.ownManifestKnown = nil
+                        savedBaseline = written; mergedOwnEntry = ownEntry
+                    }
+                    if let after = try? DataDirectory.stampEntries(folder), DataDirectory.remoteStamp(after, device: device) == remoteBefore {
+                        confirmedRemote = remoteBefore
+                    }
                 } else {
                     try DataDirectory.coordinated(url, writing: true) { path in try HistoryStorage.write(snapshot, to: path) }
                 }
@@ -539,8 +570,12 @@ final class Store: ObservableObject {
                 }
                 DispatchQueue.main.async {
                     guard let self, gate.isCurrent(generation), self.root == folder, self.directoryMutation == mutation, !self.changingDataDirectory else { return }
-                    if let savedBaseline {
-                        self.syncBaseline = savedBaseline; self.archive = savedBaseline.archive
+                    if cloud {
+                        if let savedBaseline {
+                            self.syncBaseline = savedBaseline; self.archive = savedBaseline.archive
+                            self.syncStamp = confirmedRemote
+                            self.persistenceQueue.async { [weak self] in self?.ownManifestKnown = (folder, mergedOwnEntry) }
+                        }
                         self.directoryStatus = "已保存到 iCloud 目录；上传与下载由系统完成。"
                     }
                     self.storageRetryInFlight = false
@@ -598,7 +633,9 @@ final class Store: ObservableObject {
     }
     func runSyncTimerAction() {
         if hasHistoryLoadFailure {
-            if initialDirectoryLoadFailed { retryRecordingStorage() }
+            // Each attempt reads every manifest and attachment; repeated failures (an iCloud download that has not finished)
+            // must not turn into a full read every 5 seconds. The user's own "retry" is not delayed.
+            if initialDirectoryLoadFailed, syncBackoff.allows() { retryRecordingStorage() }
             return
         }
         pollDirectory()
@@ -655,6 +692,7 @@ final class Store: ObservableObject {
                 DispatchQueue.main.async {
                     guard let self, self.root == folder, self.directoryMutation == mutation, !self.changingDataDirectory else { return }
                     self.storageRetryInFlight = false
+                    if case .failure = result { self.syncBackoff.failed() } else { self.syncBackoff.succeeded() }
                     switch result {
                     case .success(let snapshot):
                         self.syncBaseline = snapshot

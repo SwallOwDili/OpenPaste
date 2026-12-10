@@ -61,12 +61,19 @@ enum HistoryStorage {
         return .regular(size: Int(info.st_size))
     }
     static func read(from url: URL, contentRoot: URL? = nil) throws -> Archive {
+        try readSnapshot(from: url, contentRoot: contentRoot).archive
+    }
+    /// The archive and, for synchronized manifests, its sync index, from a single parse of the manifest.
+    static func readSnapshot(from url: URL, contentRoot: URL? = nil) throws -> (archive: Archive, sync: SyncIndex?) {
         try DataDirectory.ready(url)
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
-        // Older releases stored all clipboard bytes inline; keep that migration path.
-        let header = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-        guard header?["version"] != nil else { return try JSONDecoder().decode(Archive.self, from: data) }
-        let disk = try JSONDecoder().decode(DiskArchive.self, from: data)
+        let disk: DiskArchive
+        do {
+            disk = try JSONDecoder().decode(DiskArchive.self, from: data)
+        } catch DecodingError.keyNotFound(let key, let context) where key.stringValue == "version" && context.codingPath.isEmpty {
+            // Older releases stored all clipboard bytes inline and had no version; keep that migration path.
+            return (try JSONDecoder().decode(Archive.self, from: data), nil)
+        }
         guard disk.version == 2 else { throw PasteImport.failure("历史数据版本不受支持") }
         let folder = (contentRoot ?? url.deletingLastPathComponent()).appendingPathComponent("blobs", isDirectory: true)
         // Per-attachment filesystem probes dominated cold start (~1.1 s for 7,500 files):
@@ -75,7 +82,8 @@ enum HistoryStorage {
         let folderPath = folder.path
         let checkPlaceholders = DataDirectory.isCloud(folder)
         let fileManager = FileManager.default
-        let clips = try disk.clips.map { item -> Clip in
+        // Each attachment's download-state query leaves autoreleased file attributes; drop them per clip, not per read.
+        let clips = try disk.clips.map { item -> Clip in try autoreleasepool {
             var clip = item.clip
             clip.parts = try item.parts.map { try $0.map { part in
                 guard validID(part.blob) else { throw PasteImport.failure("历史内容路径无效") }
@@ -90,8 +98,8 @@ enum HistoryStorage {
                 return ClipPart(type: part.type, data: content, storageID: part.blob)
             } }
             return clip
-        }
-        return Archive(clips: clips, boards: disk.boards)
+        } }
+        return (Archive(clips: clips, boards: disk.boards), disk.sync)
     }
     static func syncIndex(from url: URL) throws -> SyncIndex? {
         try JSONDecoder().decode(DiskArchive.self, from: Data(contentsOf: url)).sync

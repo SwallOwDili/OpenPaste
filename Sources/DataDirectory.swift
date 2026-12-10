@@ -13,6 +13,19 @@ struct SyncSnapshot {
     var archive: Archive
     var index: SyncIndex
 }
+/// Spacing of automatic reads after failures: 5 s, doubling, at most 5 minutes; a success resets it.
+struct SyncRetryBackoff {
+    static let first: TimeInterval = 5
+    static let limit: TimeInterval = 300
+    private(set) var delay: TimeInterval = 0
+    private(set) var notBefore = Date.distantPast
+    func allows(_ now: Date = Date()) -> Bool { now >= notBefore }
+    mutating func failed(at now: Date = Date()) {
+        delay = min(max(delay * 2, Self.first), Self.limit)
+        notBefore = now.addingTimeInterval(delay)
+    }
+    mutating func succeeded() { delay = 0; notBefore = .distantPast }
+}
 enum DataDirectory {
     static var defaultRoot: URL { AppEnvironment.current.defaultDataRoot }
     static func deviceID(defaults: UserDefaults) -> String {
@@ -29,8 +42,8 @@ enum DataDirectory {
     static func cached(_ root: URL) throws -> SyncSnapshot? {
         let url = cacheURL(root)
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        let archive = try HistoryStorage.read(from: url)
-        return SyncSnapshot(archive: archive, index: try HistoryStorage.syncIndex(from: url) ?? baseline(archive).index)
+        let read = try HistoryStorage.readSnapshot(from: url)
+        return SyncSnapshot(archive: read.archive, index: read.sync ?? baseline(read.archive).index)
     }
     static func cache(_ snapshot: SyncSnapshot, root: URL) throws {
         try HistoryStorage.write(snapshot.archive, to: cacheURL(root), sync: snapshot.index)
@@ -68,10 +81,29 @@ enum DataDirectory {
     }
     static func usesSync(_ root: URL) -> Bool { isCloud(root) || ((try? manifests(root).isEmpty) == false) }
     static func stamp(_ root: URL) throws -> String {
-        try manifests(root).map { url in
-            let values = try url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-            return "\(url.lastPathComponent):\(values.contentModificationDate?.timeIntervalSince1970 ?? 0):\(values.fileSize ?? 0)"
-        }.joined(separator: "|")
+        try stampEntries(root).sorted { $0.key < $1.key }.map { "\($0.key):\($0.value)" }.joined(separator: "|")
+    }
+    static func manifestName(device: String) -> String { "device-\(device).json" }
+    /// Modification time and size of every device manifest, by file name.
+    static func stampEntries(_ root: URL) throws -> [String: String] {
+        var entries: [String: String] = [:]
+        for url in try manifests(root) { entries[url.lastPathComponent] = try stampEntry(url) }
+        return entries
+    }
+    static func stampEntry(_ url: URL) throws -> String {
+        let values = try url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        return "\(values.contentModificationDate?.timeIntervalSince1970 ?? 0):\(values.fileSize ?? 0)"
+    }
+    /// This device's manifest entry right now; nil when it does not exist.
+    static func ownStampEntry(_ root: URL, device: String) -> String? {
+        let url = root.appendingPathComponent(manifestName(device: device))
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return try? stampEntry(url)
+    }
+    /// The stamp of the other devices' manifests only: this device's own writes do not change it.
+    static func remoteStamp(_ entries: [String: String], device: String) -> String {
+        let own = manifestName(device: device)
+        return entries.filter { $0.key != own }.sorted { $0.key < $1.key }.map { "\($0.key):\($0.value)" }.joined(separator: "|")
     }
     static func clipSignature(_ clip: Clip) -> String {
         var metadata = clip; metadata.cachedDigest = clip.fingerprint; metadata.parts = []; metadata.boards.sort { $0.uuidString < $1.uuidString }
@@ -149,14 +181,14 @@ enum DataDirectory {
         for file in files {
             let other = try coordinated(file, writing: false) { path -> SyncSnapshot in
                 try ready(path)
-                let archive = try HistoryStorage.read(from: path)
-                return SyncSnapshot(archive: archive, index: try HistoryStorage.syncIndex(from: path) ?? baseline(archive).index)
+                let read = try HistoryStorage.readSnapshot(from: path)
+                return SyncSnapshot(archive: read.archive, index: read.sync ?? baseline(read.archive).index)
             }
             snapshot = merge(snapshot, other)
             // iCloud may retain a conflicting version when a device identity was cloned.
             for version in NSFileVersion.unresolvedConflictVersionsOfItem(at: file) ?? [] {
-                let archive = try HistoryStorage.read(from: version.url, contentRoot: root)
-                snapshot = merge(snapshot, SyncSnapshot(archive: archive, index: try HistoryStorage.syncIndex(from: version.url) ?? baseline(archive).index))
+                let read = try HistoryStorage.readSnapshot(from: version.url, contentRoot: root)
+                snapshot = merge(snapshot, SyncSnapshot(archive: read.archive, index: read.sync ?? baseline(read.archive).index))
             }
         }
         return snapshot
@@ -176,7 +208,7 @@ enum DataDirectory {
         return snapshot
     }
     static func write(_ snapshot: SyncSnapshot, root: URL, device: String, progress: ((ImportProgress) -> Void)? = nil) throws {
-        let url = root.appendingPathComponent("device-\(device).json")
+        let url = root.appendingPathComponent(manifestName(device: device))
         try coordinated(url, writing: true) { path in try HistoryStorage.write(snapshot.archive, to: path, phase: "保存同步历史", progress: progress, sync: snapshot.index) }
     }
     static func migrate(_ archive: Archive, from source: URL, to destination: URL, device: @autoclosure () -> String, environment: AppEnvironment = .current, destinationIsCloud: Bool? = nil, manifestEnumerator: (URL) throws -> [URL] = DataDirectory.manifests, progress: ((ImportProgress) -> Void)? = nil) throws -> SyncSnapshot {
@@ -262,7 +294,8 @@ extension Store {
                 case .success(let (migrated, destinationIsCloud)):
                     self.root = validatedDestination.standardizedFileURL
                     self.syncBaseline = migrated
-                    self.syncStamp = ""
+                    self.syncStamp = nil
+                    self.syncBackoff.succeeded()
                     if recoveringFromLoadFailure { self.installLoadedArchive(migrated.archive) }
                     else { self.installImportedArchive(migrated.archive) }
                     self.persistSelectedDataRoot()
@@ -281,28 +314,40 @@ extension Store {
         }
     }
     func pollDirectory(usesSync: @escaping (URL) -> Bool = DataDirectory.usesSync) {
-        guard !ephemeral, !changingDataDirectory, !importingPaste, !syncChecking else { return }
+        guard !ephemeral, !changingDataDirectory, !importingPaste, !syncChecking, syncBackoff.allows() else { return }
         syncChecking = true
         let folder = root, local = archive, baseline = syncBaseline, generation = directoryMutation
         let previousStamp = syncStamp, retry = directoryStatus.hasPrefix("等待同步")
         persistenceQueue.async {
-            let result = Result { () throws -> (SyncSnapshot, String)? in
+            let result = Result { () throws -> (snapshot: SyncSnapshot, stamp: String?, ownEntry: String?)? in
                 guard usesSync(folder) else { return nil }
-                let stamp = try DataDirectory.stamp(folder)
-                if stamp == previousStamp && !retry { return nil }
+                let device = self.deviceIDForPersistence()
+                let entries = try DataDirectory.stampEntries(folder)
+                let remoteStamp = DataDirectory.remoteStamp(entries, device: device)
+                // This process's own saves change only its own manifest, whose content it already has: no full read for them.
+                if remoteStamp == previousStamp, self.ownManifestUnchanged(entries, folder: folder, device: device), !retry { return nil }
                 let remote = try DataDirectory.load(folder)
                 let merged = DataDirectory.merge(remote, DataDirectory.changes(local, from: baseline))
-                if merged.index.clips != remote.index.clips || merged.index.boards != remote.index.boards { try DataDirectory.write(merged, root: folder, device: self.deviceIDForPersistence()) }
+                var ownEntry = entries[DataDirectory.manifestName(device: device)]
+                if merged.index.clips != remote.index.clips || merged.index.boards != remote.index.boards {
+                    try DataDirectory.write(merged, root: folder, device: device)
+                    self.ownManifestKnown = nil
+                    ownEntry = DataDirectory.ownStampEntry(folder, device: device)
+                }
                 try DataDirectory.cache(merged, root: folder)
-                return (merged, try DataDirectory.stamp(folder))
+                // A device that wrote during the read is read again on the next poll.
+                let after = try? DataDirectory.stampEntries(folder)
+                return (merged, after.map { DataDirectory.remoteStamp($0, device: device) } == remoteStamp ? remoteStamp : nil, ownEntry)
             }
             DispatchQueue.main.async {
                 defer { self.syncChecking = false }
+                if case .failure = result { self.syncBackoff.failed() } else { self.syncBackoff.succeeded() }
                 guard self.root == folder, !self.changingDataDirectory, self.directoryMutation == generation else { return }
                 switch result {
                 case .success(let update):
-                    if let (snapshot, stamp) = update {
+                    if let (snapshot, stamp, ownEntry) = update {
                         self.syncBaseline = snapshot; self.syncStamp = stamp
+                        self.persistenceQueue.async { self.ownManifestKnown = (folder, ownEntry) }
                         if self.initialDirectoryLoadFailed {
                             self.installLoadedArchive(snapshot.archive)
                             self.initialDirectoryLoadFailed = false; self.setRecordingLoadFailure(nil)
@@ -469,6 +514,105 @@ func runDataDirectoryTests() {
             check(!fm.fileExists(atPath: outsideAcceptance.path), "迁移越界在写入前失败")
         }
         defer { try? fm.removeItem(at: DataDirectory.cacheURL(shared).deletingLastPathComponent()) }
+        // Issue #33: automatic reads back off after failures.
+        var backoff = SyncRetryBackoff()
+        let t0 = Date(timeIntervalSince1970: 1000)
+        check(backoff.allows(t0), "未失败时自动读取不等待")
+        var delays: [TimeInterval] = []
+        for step in 0..<8 { backoff.failed(at: t0); delays.append(backoff.delay); _ = step }
+        check(delays == [5, 10, 20, 40, 80, 160, 300, 300] && !backoff.allows(t0.addingTimeInterval(299)) && backoff.allows(t0.addingTimeInterval(300)),
+              "自动读取失败后按 5 秒起翻倍、最长 5 分钟退避")
+        backoff.succeeded()
+        check(backoff.allows(t0) && backoff.delay == 0, "读取成功后退避复位")
+
+        // Issue #33: the persistence queue releases each task's autoreleased objects when the task ends, even while more work waits.
+        do {
+            final class Box { weak var value: NSObject? }
+            let box = Box(), queued = DispatchSemaphore(value: 0), hold = DispatchSemaphore(value: 0)
+            let queueStore = Store(root: sandbox.appendingPathComponent("autorelease-queue"))
+            queueStore.persistenceQueue.async {
+                let object = NSObject(); box.value = object
+                _ = Unmanaged.passRetained(object).autorelease()
+            }
+            queueStore.persistenceQueue.async { queued.signal(); hold.wait() }
+            queued.wait()
+            check(box.value == nil, "持久化队列非空时上一任务的自动释放对象已释放")
+            hold.signal(); queueStore.flush()
+        }
+
+        // Legacy history without a version is still read after the single-parse change.
+        do {
+            let legacy = sandbox.appendingPathComponent("legacy-history.json")
+            let legacyClip = clip("旧版内联历史")
+            try JSONEncoder().encode(Archive(clips: [legacyClip])).write(to: legacy)
+            let read = try HistoryStorage.readSnapshot(from: legacy)
+            check(read.archive.clips.map(\.id) == [legacyClip.id] && read.sync == nil, "无版本号的旧版历史仍可读取")
+            let corrupt = sandbox.appendingPathComponent("corrupt-history.json")
+            try Data("{\"version\": 2, \"clips\": 1}".utf8).write(to: corrupt)
+            do { _ = try HistoryStorage.read(from: corrupt); check(false, "损坏清单报错") } catch { check(true, "损坏清单报错") }
+        }
+
+        // Issue #33: saves and polls do not read every manifest back when nothing on disk is newer than what is in memory.
+        do {
+            let fast = sandbox.appendingPathComponent("save-fast-path")
+            defer { try? fm.removeItem(at: DataDirectory.cacheURL(fast).deletingLastPathComponent()) }
+            let remoteClip = clip("另一台设备的内容")
+            let remoteSnapshot = DataDirectory.changes(Archive(clips: [remoteClip]), from: empty, at: 1)
+            try DataDirectory.write(remoteSnapshot, root: fast, device: "B")
+            let remoteBlob = fast.appendingPathComponent("blobs").appendingPathComponent(HistoryStorage.digest(remoteClip.parts[0][0].data))
+            let remoteBlobData = try Data(contentsOf: remoteBlob)
+            let store = Store(root: fast, deviceID: "A")
+            func settle(_ condition: () -> Bool = { true }) {
+                store.flush()
+                let deadline = Date().addingTimeInterval(5)
+                repeat { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) } while (!condition() || store.syncChecking) && Date() < deadline
+                store.flush(); RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            func ownIndex() throws -> SyncIndex? { try HistoryStorage.syncIndex(from: fast.appendingPathComponent("device-A.json")) }
+            check(store.archive.clips.map(\.id) == [remoteClip.id], "同步目录读取另一设备的历史")
+            let first = clip("首次保存")
+            store.ingest(first); settle()
+            check(store.syncStamp != nil && store.directoryStatus.hasPrefix("已保存"), "首次保存合并磁盘后记下其他设备档案状态")
+            // A full read would now fail on the missing attachment: saving and polling must not need one.
+            try fm.removeItem(at: remoteBlob)
+            let second = clip("快速保存")
+            store.ingest(second); settle()
+            let secondWritten = try ownIndex()?.clips[second.id.uuidString] != nil
+            check(store.directoryStatus.hasPrefix("已保存") && store.recordingSafetyPaused == false && secondWritten,
+                  "其他设备档案未变时保存只写本机档案、不重读全部档案与附件")
+            // The save writes back attachments it still holds in memory; take it away again so a full read would fail.
+            try? fm.removeItem(at: remoteBlob)
+            store.pollDirectory(); settle()
+            check(!store.directoryStatus.hasPrefix("等待同步") && store.archive.clips.contains { $0.id == second.id },
+                  "本进程自己的保存不触发轮询完整重读")
+            // Failure backoff: the next automatic poll waits instead of reading again at once.
+            store.directoryStatus = "等待同步：fixture"
+            store.pollDirectory(); settle()
+            check(store.directoryStatus.hasPrefix("等待同步") && store.syncBackoff.delay == 5, "轮询完整读取失败后进入退避")
+            var probed = 0
+            store.pollDirectory(usesSync: { _ in probed += 1; return true }); settle()
+            check(probed == 0 && !store.syncChecking, "退避期间自动轮询不再读取")
+            store.syncBackoff.succeeded()
+            try remoteBlobData.write(to: remoteBlob)
+            // Another device writes: the next poll merges it.
+            let remoteNew = clip("另一台设备新增")
+            try DataDirectory.write(DataDirectory.changes(Archive(clips: [remoteNew, remoteClip]), from: remoteSnapshot, at: Date().timeIntervalSince1970), root: fast, device: "B")
+            store.pollDirectory(); settle { store.archive.clips.contains { $0.id == remoteNew.id } }
+            check(store.archive.clips.contains { $0.id == remoteNew.id } && store.syncBackoff.delay == 0, "其他设备档案变化后轮询合并其内容")
+            // A copy of this device's identity on another Mac rewrites device-A.json: the next save must merge, not overwrite.
+            let onDisk = try DataDirectory.load(fast)
+            let cloneClip = clip("复制了设备标识的另一台 Mac")
+            try DataDirectory.write(DataDirectory.changes(Archive(clips: [cloneClip] + onDisk.archive.clips), from: onDisk, at: Date().timeIntervalSince1970 + 1), root: fast, device: "A")
+            let third = clip("外部改写后的保存")
+            store.ingest(third); settle()
+            let reloaded = try DataDirectory.load(fast)
+            check(reloaded.archive.clips.contains { $0.id == cloneClip.id } && reloaded.archive.clips.contains { $0.id == third.id } &&
+                  store.archive.clips.contains { $0.id == cloneClip.id },
+                  "本机档案被外部改写时保存先合并，不覆盖丢失")
+            let restarted = Store(root: fast, deviceID: "A")
+            check(Set(restarted.archive.clips.map(\.id)) == Set([remoteClip.id, first.id, second.id, remoteNew.id, cloneClip.id, third.id]), "重启后历史完整")
+        }
+
         let benchmark = Archive(clips: (0..<7500).map { clip("性能测试 \($0)") })
         let benchmarkBaseline = DataDirectory.baseline(benchmark)
         let began = Date()
