@@ -577,3 +577,13 @@ Command 单修饰键回归：在隔离配置的通用设置点击“更改…”
 5. 正式候选 ZIP 的架构、签名、版本、资源、解压完整性和 SHA-256 尚未从最终产物反向核验。
 
 无法取得外部条件时，应在发布记录中保留“待实测”和具体风险，不得用单元模拟替代真实系统结论。
+
+## 候选验收记录：v0.0.8-rc1（2026-11-28）
+
+- **候选**：main `84e9ab78`（PR #32 合并后），CI「Check and package」产物 `OpenPaste-main-84e9ab78-macos-arm64.zip`，SHA-256 `ee0c2a38d8ed4170bb42d6dd57b5c9844945958b4fdacfa9789ab9ada0d370f8`（与产物内 `SHA256SUMS.txt` 一致），版本标识 `main-84e9ab78`、Build 71、arm64、ad-hoc 签名。源码树与已执行单元测试的 `cf49f40` 完全相同。
+- **签名**：ad-hoc 签名无法沿用已授予的辅助功能权限，验收时把同一产物复制一份、只用本机“OpenPaste Local Signing”证书重签（`codesign --force --sign`，Info.plist 与二进制不变），**不是**最终 Release 包（Release 由工作流以仓库证书构建 universal 包）。
+- **环境**：macOS 15.6（24G84）、Mac15,12（Apple M3）；隔离 profile（`--acceptance-profile`，经 `spawn-disclaimed` 启动），PasteFixture 作为粘贴目标；普通实例在验收期间退出，结束后恢复；验收前保存、结束后恢复系统剪贴板。
+- **自动门禁**：main `84e9ab78` 的 CI「Test and security」「Check and package」通过；本机 `scripts/unit-tests.sh` 849 项通过（同一源码树）。本机未在候选源码上单独运行 `scripts/check.sh`。
+- **GUI 核心操作**（dsh-cua 与程序按键/拖拽；每次拖拽前确认面板在最上层且起点为目标卡片）：① 冷启动：`launch.store-init` 246–319 ms，面板宿主同步 83–103 ms；② 记录：短文字、含 Emoji 长文字、RTF（粗体与红字保留）、链接（example.com 显示页面标题）、颜色（整张铺色）、PNG（320×200 尺寸标签）6 条均正确成卡，重启同一 profile 后保留；③ 呼出：⌘⇧V，`shelf.show` 33 ms；④ 搜索：键入“a1”只剩目标卡片，首字符未丢；⑤ 回车直接粘贴到 PasteFixture 成功，粘贴后剪贴板恢复；⑥ 空格打开、再按空格关闭预览，Esc 收起面板；⑦ 拖到短信（测试会话为无收件人的“新信息”）：拖到正文与已有草稿——短信自行生成卡片、OpenPaste 不插手；对话区域松手——发送前复查发现选区被重置到 0 并重新选中，得到草稿加 1 张卡片、无网址文字；短信不插入处松手——卡片接在草稿后；选中文字后拖——不粘贴（text-selected）；Esc——无动作。主循环：冷启动阶段最大 82 ms；拖到短信那一轮出现 3 次 241–305 ms 的停顿（拖地图卡片到短信的前三轮，时间点在面板显示后 2.9–5.9 s），**未定位**。排查（同源码本地计时构建，隔离 profile）：拖拽开始时读取短信输入框 5–57 ms（首次最长）、生成拖拽数据 <1 ms、文字卡片 0 ms；短信在前台或后台、在正文松手、拖拽中全屏截图、确认面板的辅助功能遍历，主循环最大 4–98 ms；按原流程完整复现 2 次无 >80 ms 停顿。日志见证据目录 `stall-investigation.log`。证据：`build/test-logs/candidate-84e9ab78-20261128/`（git 忽略）。
+- **异常**：一次因 dsh-cua 的 `type_text` 在面板中产生非预期按键，误把 RTF 卡片粘进 PasteFixture；一次呼出面板时最前面是用户的 Edge（切换到 PasteFixture 未生效），测试文字的 ⌘V 发给了 Edge 当前页面，截图未见文字落入可见输入框，屏幕外焦点无法排除；此后改为呼出前确认最前面的应用。验收期间候选记录了系统剪贴板中的用户内容，隔离数据目录已在结束后删除。
+- **未执行**：P0 的 1,000/7,500 条历史与呼出性能对照、设置页、收藏板、编辑、快速翻译、更新检查、iCloud、Intel 与 macOS 14、universal 包本身（Release 工作流产物需发布后核验 SHA-256 与架构）。
