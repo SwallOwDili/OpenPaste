@@ -1940,6 +1940,8 @@ if CommandLine.arguments.contains("--interaction-policy-test") {
     runStorageRecoveryTests()
 } else if CommandLine.arguments.contains("--permission-monitor-test") {
     runPermissionMonitorTests()
+} else if CommandLine.arguments.contains("--launch-at-login-test") {
+    runLaunchAtLoginTests()
 } else if CommandLine.arguments.contains("--content-editing-test") {
     runContentEditingTests()
 } else if CommandLine.arguments.contains("--capture-boundary-test") {

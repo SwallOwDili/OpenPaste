@@ -18,6 +18,7 @@ TEST_FLAGS = {
     "--filter-test",
     "--interaction-policy-test",
     "--keyboard-test",
+    "--launch-at-login-test",
     "--layout-test",
     "--maintenance-test",
     "--navigation-test",

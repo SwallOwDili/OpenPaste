@@ -19,6 +19,7 @@ REQUIRED_HEADLESS_CHECKS = {
     '--drag-provider-test',
     '--filter-test',
     '--interaction-policy-test',
+    '--launch-at-login-test',
     '--maintenance-test',
     '--navigation-test',
     '--paste-import-unit-test',
