@@ -4,7 +4,7 @@ import AppKit
 enum SettingsPage: String, CaseIterable {
     case general = "通用", translation = "快速翻译", privacy = "隐私与权限", data = "数据管理", about = "关于"
     var icon: String { switch self { case .general: return "slider.horizontal.3"; case .translation: return "character.bubble"; case .privacy: return "hand.raised"; case .data: return "externaldrive"; case .about: return "info.circle" } }
-    var subtitle: String { switch self { case .general: return "调整呼出方式、历史记录与内容预览"; case .translation: return "连接你自己的翻译服务，选中即译"; case .privacy: return "控制记录范围与直接粘贴权限"; case .data: return "管理本机历史，或从 Paste 迁移内容"; case .about: return "应用信息与使用授权" } }
+    var subtitle: String { switch self { case .general: return "调整启动与呼出方式、历史记录与内容预览"; case .translation: return "连接你自己的翻译服务，选中即译"; case .privacy: return "控制记录范围与直接粘贴权限"; case .data: return "管理本机历史，或从 Paste 迁移内容"; case .about: return "应用信息与使用授权" } }
 }
 final class SettingsDirectoryInfo: ObservableObject {
     @Published private(set) var isCloud = false
@@ -239,6 +239,7 @@ struct SettingsPageView: View {
     }
     private var general: some View {
         VStack(alignment: .leading, spacing: 22) {
+            group("启动") { LaunchAtLoginSettings(model: LaunchAtLogin.shared) }
             group("键盘操作") {
                 HStack { Text("呼出剪贴板"); Spacer(); Text(store.recordingShortcut ? "请按组合键…" : store.shortcutLabel).font(.system(size: 12, weight: .medium, design: .monospaced)).padding(.horizontal, 10).padding(.vertical, 6).background(.quaternary, in: RoundedRectangle(cornerRadius: 6)); Button(store.recordingShortcut ? "取消" : "更改…") { Controller.shared.beginShortcutRecording() } }
                 HStack { note(store.shortcutNotice.isEmpty ? "使用 ⌘、⌃ 或 ⌥ 搭配一个按键，也可组合 ⇧。录制时按 Esc 取消。" : store.shortcutNotice); Spacer(); Button("恢复默认") { Controller.shared.cancelShortcutRecording(); Controller.shared.installShortcut(.standard, persist: true) }.buttonStyle(.link).font(.caption) }

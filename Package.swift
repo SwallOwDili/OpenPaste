@@ -10,6 +10,7 @@ let testOnlySources = [
     "FilterTests.swift",
     "InteractionPolicyTests.swift",
     "KeyboardTests.swift",
+    "LaunchAtLoginTests.swift",
     "LinkPreviewBoundaryTests.swift",
     "MaintenanceTests.swift",
     "PasteQueueTests.swift",
@@ -45,7 +46,7 @@ let package = Package(
                 .linkedFramework("Carbon"), .linkedFramework("ApplicationServices"),
                 .linkedFramework("LinkPresentation"), .linkedFramework("MapKit"),
                 .linkedFramework("Vision"), .linkedFramework("WebKit"),
-                .linkedFramework("Quartz"),
+                .linkedFramework("Quartz"), .linkedFramework("ServiceManagement"),
                 .linkedLibrary("sqlite3"),
                 .unsafeFlags(["-Xlinker", "-ObjC"])
             ]
