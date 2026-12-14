@@ -707,6 +707,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPop
         logInteraction("shelf.hide", reason: "settings")
         panel.orderOut(nil)
         logInteraction("settings.open")
+        // The window may already be open and the system may decline to activate the app, so it never becomes key again;
+        // re-read the login item here so a change made in System Settings still shows.
+        LaunchAtLogin.shared.refresh()
         let request = settingsRequest
         RunLoop.main.perform(inModes: [.default]) { [weak self] in
             guard let self, self.settingsRequest == request, self.store.settings,

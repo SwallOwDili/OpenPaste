@@ -103,6 +103,7 @@ final class LaunchAtLogin: ObservableObject {
             lock.lock(); refreshPending = false; lock.unlock()
             let current = service.status()
             DispatchQueue.main.async { [self] in
+                record("login-item.refresh", ["status": "\(current)", "changed": status != current ? "true" : "false"])
                 guard status != current else { return }
                 status = current
                 // The system state moved on (fixed or approved in System Settings), so an old failure no longer applies.
@@ -171,6 +172,9 @@ struct LaunchAtLoginSettings: View {
         // Coming back from System Settings makes the settings window key again; pick up any change made there.
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { notification in
             if let window = notification.object as? NSWindow, window === Controller.shared?.settingsWindow { model.refresh() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if Controller.shared?.settingsWindow?.isVisible == true { model.refresh() }
         }
     }
 }

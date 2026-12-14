@@ -114,7 +114,9 @@ func runLaunchAtLoginTests() {
         let model = LaunchAtLogin(service: fake.service, availability: .available, record: { recorded.append(($0, $1)) })
         model.refresh(); settle { model.status != nil }
         model.setEnabled(true); settle { !model.busy }
-        check(recorded.count == 1 && recorded[0].0 == "login-item.enable" && recorded[0].1 == ["status": "notRegistered", "error": "SMAppServiceErrorDomain:22"], "diagnostics carry only the event, status and error code")
+        let enables = recorded.filter { $0.0 == "login-item.enable" }
+        check(enables.count == 1 && enables[0].1 == ["status": "notRegistered", "error": "SMAppServiceErrorDomain:22"], "diagnostics carry only the event, status and error code")
+        check(recorded.first.map { $0.0 == "login-item.refresh" && $0.1 == ["status": "notRegistered", "changed": "true"] } == true, "refresh records only the status and whether it changed")
         check(!model.isOn && model.status == .notRegistered && model.failure.contains("未能开启") && model.canChange, "failed register reverts and explains")
         model.setEnabled(true)
         check(model.failure.isEmpty, "a new attempt clears the old failure")
