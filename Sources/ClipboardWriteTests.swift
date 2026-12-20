@@ -223,6 +223,19 @@ func runClipboardWriteTests() {
     check(ClipboardWrite.restore(emptySnapshot, to: pasteboard, expectedChangeCount: pasteboard.changeCount) == .written, "an originally empty clipboard can be restored")
     check(pasteboard.types?.isEmpty != false, "empty restoration removes the temporary selection")
 
+    // Issue #38: Universal Clipboard items must never be pulled by ClipboardWrite.snapshot.
+    let remoteSnapshotProvider = SlowPasteboardDataProvider(delay: 0.300)
+    let remoteSnapshotItem = NSPasteboardItem()
+    remoteSnapshotItem.setData(Data(), forType: ClipboardWrite.remoteClipboardType)
+    check(remoteSnapshotItem.setDataProvider(remoteSnapshotProvider, forTypes: [textType, .fileURL]), "remote snapshot fixture installs delayed flavors")
+    pasteboard.clearContents()
+    check(pasteboard.writeObjects([remoteSnapshotItem]), "remote snapshot fixture writes")
+    let remoteSnapStart = ProcessInfo.processInfo.systemUptime
+    check(ClipboardWrite.snapshot(pasteboard) == nil, "complete snapshot immediately rejects Universal Clipboard items")
+    let partialRemoteSnap = ClipboardWrite.snapshot(pasteboard, requireComplete: false)
+    let remoteSnapElapsed = ProcessInfo.processInfo.systemUptime - remoteSnapStart
+    check(partialRemoteSnap != nil && remoteSnapshotProvider.requests == 0 && remoteSnapElapsed < 0.05, "partial snapshot also skips remote clipboard items with zero provider requests")
+
     // NSPasteboard exposes no cross-process compare-and-swap operation. These tests
     // cover observable ownership changes, not the unavoidable interval between the
     // final changeCount check and the destructive system call.

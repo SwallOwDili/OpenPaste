@@ -268,6 +268,10 @@ extension Controller {
                     return
                 }
                 let copiedChangeCount = pb.changeCount
+                if ClipboardWrite.isRemoteClipboard(pb) {
+                    failSelectionCapture("剪贴板已被其他内容更新，已取消翻译")
+                    return
+                }
                 let copied = pb.string(forType: .string)
                 let confidential = pb.types?.contains(where: { $0.rawValue.contains("Concealed") || $0.rawValue.contains("confidential") || $0.rawValue.contains("Transient") }) == true
                 let fileSelection = SelectionCapturePolicy.isFileSelection(types: pb.types ?? [])
