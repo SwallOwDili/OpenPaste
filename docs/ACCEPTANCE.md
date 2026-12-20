@@ -332,6 +332,25 @@ Issue #36 验收记录（2026-12-15，**本机签名构建，非候选安装包*
 | 边界 | 同内容重复复制保留收藏和自定义名称；20 MB 单条上限；条数不限制时仍受总容量约束；敏感标记、暂停和排除应用不记录；快于 0.3 秒轮询的连续复制允许漏掉中间内容，切换应用与捕获交叠时来源不保证完全准确 | 单元；GUI | 已有部分单元覆盖，待执行确认；轮询时序待实测 |
 | 恢复 | 删除当前条目或清空历史后，未变化剪贴板不应立即复活；再次真实复制可重新记录；强退、磁盘满、索引损坏或附件缺失后核对活动索引、备份和实际可读历史，发现覆盖或损坏记为失败 | 单元；GUI | 已有部分单元覆盖，待执行确认；系统故障恢复待实测 |
 
+#### 通用剪贴板大文件与承诺数据读取（Issue #38）
+
+报告：0.0.7 在两台开启通用剪贴板的 Mac 间，发送端复制约 3 GB 压缩包后，接收端弹出系统通用剪贴板读取进度窗口，OpenPaste 长时间无响应、约每 2 分钟出现一次 `-[NSPasteboardItem dataForType:]: promise keeping timed out` 并持续约 14 分钟，`useractivityd` 持续写约 1.26 GB 临时文件，SSH 发送退出信号也未退出。原因：后台 0.3 秒轮询在主线程直接调用 `readObjects(forClasses: [NSURL.self])` 与逐格式 `item.data(forType:)`；通用剪贴板条目的实际载荷在首次读取时才由 `useractivityd` 跨设备拉取，读取前系统不提供载荷大小，无论是跨设备大文件还是图像软件内直接复制的 GB 级纯像素图片，只要请求载荷就会触发跨设备下载与系统进度窗口，且单次读取超时返回空后又继续逐个请求同一条目的其余格式（约 7 种格式累加为约 14 分钟主线程阻塞），主循环无法处理界面事件与退出信号；此外剪贴板未变时呼出面板的强制捕获及快速翻译选区复制兜底也会对当前剪贴板同步遍历 `data(forType:)`。
+
+方案调整记录（2026-12-20）：初版曾区分跨设备文件与跨设备文字/图片并重构本地读取状态机，因 macOS 读取前不提供远端载荷大小（如 2 GB 纯位图仍会触发系统下载窗）且改动面偏大，按最小改动原则收敛为：仅对含通用剪贴板标记 `com.apple.is-remote-clipboard` 的条目在读取入口、剪贴板快照与翻译选区复制兜底三处直接静默跳过，不改动原有本机捕获流程。
+
+要求：
+
+- 剪贴板任一条目含通用剪贴板标记（`com.apple.is-remote-clipboard`）时，无论内容为文件、图片或文字，`captureContents` 在调用 `readObjects` 或 `data(forType:)` 前仅检查类型列表即静默返回（`captureNotice` 保持为空），不触发接收端 `useractivityd` 跨设备传输或系统进度窗口，系统剪贴板保持原状态供用户在目标位置手动按 ⌘V 粘贴；剪贴板未变时呼出面板执行 `capture(force: true)` 同样在类型检查处直接静默返回。
+- `ClipboardWrite.snapshot` 与快速翻译选区复制兜底遇到含 `com.apple.is-remote-clipboard` 的剪贴板时，直接判定无法完整暂存并返回，不调用 `data(forType:)`；兜底等待期间若剪贴板变为含 `com.apple.is-remote-clipboard` 的远端内容，按外部更新取消翻译，不读取远端载荷、不用旧快照覆盖。
+- 原有本机文字、链接、图片、文件引用、敏感标记与排除应用捕获逻辑保持不变。
+
+| 路径 | 验收内容 | 层级与条件 | 当前状态 |
+| --- | --- | --- | --- |
+| 正常 | 本机文字、链接、图片、落盘文件引用照常捕获；所有带 `com.apple.is-remote-clipboard` 的跨设备条目（文件、大图、文字）均静默跳过、面板无多余提示且原有历史卡片正常显示，系统剪贴板仍可按需读取/粘贴 | 单元；跨进程独立剪贴板；GUI 隔离 profile；双设备外部 | 已通过（单元；跨进程独立剪贴板；GUI 隔离 profile）；双 Mac 真实通用剪贴板环境阻塞 |
+| 边界 | 跨设备文件（含 Finder 附带 `public.tiff` 图标与文件名文本）、跨设备纯图像（模拟 2 GB 未压缩位图承诺）、跨设备多格式文字（含排除应用处于前台时）：提供器请求次数均为 0，剪贴板 `changeCount` 与原条目保持不变；快速翻译完整/部分快照对远端剪贴板的提供器请求次数均为 0 | 单元；跨进程独立剪贴板；GUI 隔离 profile | 已通过（单元；跨进程独立剪贴板；GUI 隔离 profile） |
+| 恢复 | 同一 `changeCount` 下重复轮询或呼出面板 `capture(force: true)`，远端条目的提供器请求次数保持为 0；远端未拉取条目驻留剪贴板期间进程收到退出请求可立即完成 `flush` 退出；随后本机复制普通内容立即恢复记录 | 单元；跨进程独立剪贴板；GUI 隔离 profile；双设备 3 GB 文件外部 | 已通过（单元；跨进程独立剪贴板；GUI 隔离 profile）；双 Mac 3 GB 压缩包真实通用剪贴板环境阻塞 |
+| 性能 | 远端通用剪贴板静默跳过与同变更号再次呼出面板的同步耗时 < 10 ms；跨进程提供器设置长延迟（8 s）模拟未传输远端大文件/大图时，后台轮询、呼出面板与退出应用的进程主循环最大停顿 ≤ 100 ms，退出耗时 < 200 ms | 进程内/跨进程计时；GUI 隔离 profile | 已通过（进程内/跨进程计时；GUI 隔离 profile） |
+
 ### 搜索与筛选
 
 | 路径 | 验收内容 | 层级与条件 | 当前状态 |
@@ -654,3 +673,65 @@ GUI 系统设置联动补测（2026-12-15 02:00–02:16，用户同意后操作�
 - **GUI 核心操作**（dsh-cua 与程序按键/拖拽；每次拖拽前确认面板在最上层且起点为目标卡片）：① 冷启动：`launch.store-init` 246–319 ms，面板宿主同步 83–103 ms；② 记录：短文字、含 Emoji 长文字、RTF（粗体与红字保留）、链接（example.com 显示页面标题）、颜色（整张铺色）、PNG（320×200 尺寸标签）6 条均正确成卡，重启同一 profile 后保留；③ 呼出：⌘⇧V，`shelf.show` 33 ms；④ 搜索：键入“a1”只剩目标卡片，首字符未丢；⑤ 回车直接粘贴到 PasteFixture 成功，粘贴后剪贴板恢复；⑥ 空格打开、再按空格关闭预览，Esc 收起面板；⑦ 拖到短信（测试会话为无收件人的“新信息”）：拖到正文与已有草稿——短信自行生成卡片、OpenPaste 不插手；对话区域松手——发送前复查发现选区被重置到 0 并重新选中，得到草稿加 1 张卡片、无网址文字；短信不插入处松手——卡片接在草稿后；选中文字后拖——不粘贴（text-selected）；Esc——无动作。主循环：冷启动阶段最大 82 ms；拖到短信那一轮出现 3 次 241–305 ms 的停顿（拖地图卡片到短信的前三轮，时间点在面板显示后 2.9–5.9 s），**未定位**。排查（同源码本地计时构建，隔离 profile）：拖拽开始时读取短信输入框 5–57 ms（首次最长）、生成拖拽数据 <1 ms、文字卡片 0 ms；短信在前台或后台、在正文松手、拖拽中全屏截图、确认面板的辅助功能遍历，主循环最大 4–98 ms；按原流程完整复现 2 次无 >80 ms 停顿。日志见证据目录 `stall-investigation.log`。证据：`build/test-logs/candidate-84e9ab78-20261128/`（git 忽略）。
 - **异常**：一次因 dsh-cua 的 `type_text` 在面板中产生非预期按键，误把 RTF 卡片粘进 PasteFixture；一次呼出面板时最前面是用户的 Edge（切换到 PasteFixture 未生效），测试文字的 ⌘V 发给了 Edge 当前页面，截图未见文字落入可见输入框，屏幕外焦点无法排除；此后改为呼出前确认最前面的应用。验收期间候选记录了系统剪贴板中的用户内容，隔离数据目录已在结束后删除。
 - **未执行**：P0 的 1,000/7,500 条历史与呼出性能对照、设置页、收藏板、编辑、快速翻译、更新检查、iCloud、Intel 与 macOS 14、universal 包本身（Release 工作流产物需发布后核验 SHA-256 与架构）。
+
+## Issue #38 专项验收记录（2026-12-20，最小改动基线）
+
+### 候选基线
+
+- Commit：`3fa5e31`（分支 `fix/issue-38-skip-remote-clipboard`，基于 `origin/main`）
+- Git 状态：dirty（仅含 Issue #38 最小改动源码、测试与文档变更；源码与 README 差异已保存于 `build/test-logs/issue-38/source.diff`，SHA-256 `665b5344c4e92e3fbc55ab478496794ced9422f43b8a488666c04caa875b4d9a`；生产代码仅新增 16 行：`Sources/Model.swift` +1、`Sources/Translation.swift` +4、`Sources/ClipboardWrite.swift` +11）
+- 候选构建产物与 SHA-256：`build/OpenPaste.app/Contents/MacOS/OpenPaste`（SHA-256 `9344973d2184197eb5b96e42646edf623f31217b440c7eb7ae5bb323a881b475`；专项验证尚未打包最终发布 ZIP）
+- 签名：本地构建临时签名（ad-hoc `-`），`codesign -dr - build/OpenPaste.app` 输出 `# designated => cdhash H"ed8ad277622098d4123aa6608dd67aba5b6711fb"`
+- 执行人、日期：Agent 自动化与隔离桌面实测，2026-12-20
+- 关联变更、Issue：GitHub Issue #38（通用剪贴板复制约 3 GB 文件后，接收端 OpenPaste 读取反复超时）
+
+### 环境
+
+- 验证层级：单元 / 本机跨进程独立剪贴板 / GUI 隔离 profile（双设备通用剪贴板层标环境阻塞）
+- Mac 型号、CPU 架构、macOS：`Mac15,12`（Apple M3，`arm64`），macOS 15.6（`24G84`）
+- 测试账户与数据目录：当前登录桌面会话 + `--acceptance-profile` 独立目录 `build/acceptance/<uuid>` 与独立 `UserDefaults` suite（测试前用 CorePasteboard 完整备份用户 `NSPasteboard.general` 全部条目与非 UTI 原生 flavor，SHA-256 `870ed027439f346e2fbc3f9a20157026cb46583057a382e66b667b2b730ac0f7`，平稳退出 `/Applications/OpenPaste.app`；测试中启用独立验收前台窗口避免桌面其他常驻应用探查剪贴板，且所有 `.general` 写入均使用 `prepareForNewContents(with: .currentHostOnly)` 防止本机 `useractivityd` 向用户其他 Apple 设备广播测试剪贴板；测试后完整恢复系统剪贴板并核对 SHA-256 一致、清理隔离目录与 suite、重启恢复 `/Applications/OpenPaste.app`）
+- 网络、第二台 Mac 条件：单机本地环境（`useractivityd` 运行中，缺少第二台登录同一 Apple 账户的 Mac，双设备 3 GB 通用剪贴板真实传输标为环境阻塞）
+- 冷路径定义：隔离空 profile 首次启动候选 `build/OpenPaste.app` 并首次通过 `kAEReopenApplication` 呼出面板
+- 热路径定义：同一运行实例在驻留 8 s 延迟远端大图条目时第二次呼出面板
+- 数据量：隔离 profile 初始 1 条种子文本 + 验收过程写入 2 条本机文本与 3 类跨进程模拟通用剪贴板条目（Finder 多格式文件承诺、8 s 延迟纯位图承诺、8 s 延迟多格式文本承诺）
+
+### 验收项：通用剪贴板大文件与承诺数据读取（Issue #38 / 正常・边界・恢复・性能）
+
+- 状态：已通过（单元；跨进程独立剪贴板；GUI 隔离 profile） / 环境阻塞（双 Mac 3 GB 真实通用剪贴板）
+- 前置条件与固定夹具：
+  - 无 GUI 门禁：`--capture-boundary-test`（29 项断言，含跨进程 1.5 s 阻塞远端提供器子进程）与 `--clipboard-write-test`（58 项断言）。
+  - 桌面 GUI 隔离验收：候选 `build/OpenPaste.app --acceptance-profile <uuid>` + 独立子进程 `NSPasteboardItemDataProvider` 向 `NSPasteboard.general`（`.currentHostOnly`）依次发布带 `com.apple.is-remote-clipboard` 的多格式文件、8.0 s 延迟纯位图、8.0 s 延迟多格式文本。
+- 操作步骤：
+  1. 执行 `scripts/unit-tests.sh`、`scripts/check.sh`、`scripts/security-check.sh` 全量自动门禁。
+  2. 备份用户剪贴板并退出已安装 `/Applications/OpenPaste.app`，以独立 `--acceptance-profile` 启动候选 `build/OpenPaste.app`。
+  3. 写入本机文本 `OPENPASTE_ISSUE38_LOCAL_BEFORE`，等待后台 0.3 s 轮询落盘。
+  4. 由独立提供器进程写入带 `com.apple.is-remote-clipboard` 的 Finder 文件条目（`.fileURL` + `.tiff` + `.string` + `com.apple.icns`），经历至少 3 轮后台轮询后发送 `kAEReopenApplication` 呼出 GUI 面板，再用目标消费端（`readObjects(forClasses: [NSURL.self])`）按需读取该文件 URL。
+  5. 由独立提供器进程依次写入带 `com.apple.is-remote-clipboard` 且单次读取延迟 8.0 s 的纯位图条目（`.tiff` + `.png`，模拟 2 GB 未压缩图像）和多格式文本条目（`.string` + `.rtf`），轮询并再次呼出 GUI 面板。
+  6. 写入本机文本 `OPENPASTE_ISSUE38_LOCAL_AFTER` 验证恢复捕获，再写入 8.0 s 延迟远端条目并立即向候选进程发送 `terminate()` 测量退出耗时。
+- 预期结果：所有含 `com.apple.is-remote-clipboard` 的条目在后台轮询、强制呼出面板与剪贴板快照中均产生 `0` 次提供器数据请求，面板无警告横幅，系统剪贴板 `changeCount` 与按需粘贴能力保持完好；本机复制正常记录；驻留 8 s 远端条目期间主循环最大停顿 ≤ 100 ms，退出耗时 < 200 ms。
+- 实际结果：
+  - 正常路径：本机复制前后均正常落盘；远端文件、远端纯位图、远端文本全部静默跳过（历史未污染、`captureNotice` 为空），GUI 面板窗口在屏可见（`windows=1`），目标消费端按需读取 `.fileURL` 成功解析文件名且仅触发 1 次消费端请求。
+  - 边界输入与结果：Finder 多格式远端文件、2 GB 级纯位图承诺（8 s 延迟）、多格式远端文本（含排除应用处于前台时）提供器请求次数均为 `0`，`changeCount` 未被改动；`ClipboardWrite.snapshot`（完整与 `requireComplete: false` 部分快照）对远端剪贴板请求次数均为 `0`（耗时 < 1 ms）。
+  - 失败注入与恢复结果：同一 `changeCount` 下执行 `capture(force: true)` 请求次数保持 `0`；驻留 8.0 s 远端提供器期间调用 `terminate()`，候选进程在 `34.5 ms` 内完成 `flush` 正常退出（提供器请求次数 `pre=0, post=0`，日志记录 `event=app.terminate`）；本机再次复制 `OPENPASTE_ISSUE38_LOCAL_AFTER` 立即恢复记录。
+- 冷路径结果：隔离空 profile 首次启动 `launch.delegate-tail-ms=612.5 ms`；首次在远端文件驻留时呼出面板 AppleEvent 往返 `36.8 ms`（`AcceptanceMetrics` `shelf.show sync-ms=29.9 ms, next-turn-ms=56.7 ms`）。
+- 热路径结果：驻留 8.0 s 延迟远端纯位图时再次呼出面板 AppleEvent 往返 `17.6 ms`（`AcceptanceMetrics` `shelf.show sync-ms=14.2 ms, next-turn-ms=29.0 ms`）。
+- 总时间：`scripts/unit-tests.sh` 125.9 s；`scripts/check.sh` 114.5 s；`scripts/security-check.sh` 2.5 s；GUI 隔离桌面验收 11.0 s。
+- 首个可见结果时间：远端文件静默跳过单次同步耗时 `< 1 ms`；GUI 面板首次呼出可见 `36.8 ms`。
+- 最大停顿：`22.1 ms`（`max-turn-ms=57.7 ms`，`samples=248`，发生于面板图标着色阶段；测量方式：`AcceptanceMetrics` 20 ms `CFRunLoop` 心跳定时器与 `beforeWaiting`/`afterWaiting` 观察器自动采样，驻留 8.0 s 远端提供器期间无任何超 100 ms 停顿）。
+- 日志、文件哈希或证据：
+  - `build/test-logs/issue-38/unit-tests.log`
+  - `build/test-logs/issue-38/check.log`
+  - `build/test-logs/issue-38/security-check.log`
+  - `build/test-logs/issue-38/gui-acceptance.log`
+  - `build/test-logs/issue-38/acceptance-OpenPaste.log`
+  - `build/test-logs/issue-38/acceptance-app-stdout.log`
+  - `build/test-logs/issue-38/acceptance-history.json`
+  - `build/test-logs/issue-38/source.diff`
+- 关联功能回归结果：全部 19 项无 GUI 回归入口（剪贴板写入恢复、捕获边界、启动恢复、大图持久化、5000 条搜索导航、链接预览边界、卡片外观、拖放策略、翻译配置与本地模拟 HTTP、粘贴队列等）与 Python 入口/构建/依赖审计测试全部通过。
+- 复核结论：本机单元、跨进程与隔离桌面 GUI 验收通过；真实双 Mac 3 GB 通用剪贴板联调受单机环境阻塞，发布前需按下方风险表在双设备环境补测确认。
+
+### 未完成与发布风险
+
+| 验收项 | 状态 | 所缺环境或失败原因 | 影响 | 责任人 | 解除条件 |
+| --- | --- | --- | --- | --- | --- |
+| Issue #38 双 Mac 通用剪贴板复制约 3 GB 文件 / 2 GB 大图实机联调 | 环境阻塞 | 当前仅有一台 Mac，缺少同一 Apple 账户下的第二台 Mac 触发真实 Handoff / `useractivityd` 跨设备通用剪贴板广播 | 本机已通过真实 `com.apple.is-remote-clipboard` 类型标记与跨进程 8 s 阻塞提供器验证 0 次载荷请求，但真实双机 Finder / 图像软件粘贴体验仍须实机确认 | 维护者 / 报告人 | 在两台开启通用剪贴板的 Mac 上安装同一候选包，发送端复制约 3 GB 压缩包与大尺寸图片，确认接收端不自动弹出系统进度窗、OpenPaste 呼出与退出无卡顿、Finder 手动 ⌘V 正常粘贴 |

@@ -1,6 +1,13 @@
 import AppKit
 
 enum ClipboardWrite {
+    static let remoteClipboardType = NSPasteboard.PasteboardType("com.apple.is-remote-clipboard")
+
+    static func isRemoteClipboard(_ pasteboard: NSPasteboard) -> Bool {
+        pasteboard.types?.contains(remoteClipboardType) == true
+            || (pasteboard.pasteboardItems ?? []).contains { $0.types.contains(remoteClipboardType) }
+    }
+
     typealias Writer = (NSPasteboard, [NSPasteboardItem]) -> Bool
     enum FailureRecovery {
         case none
@@ -28,6 +35,10 @@ enum ClipboardWrite {
             let complete = pasteboard.types?.isEmpty != false
             guard pasteboard.changeCount == changeCount else { return nil }
             return requireComplete && !complete ? nil : Snapshot(items: [], changeCount: changeCount, isComplete: complete)
+        }
+        if sources.contains(where: { $0.types.contains(remoteClipboardType) }) {
+            guard pasteboard.changeCount == changeCount else { return nil }
+            return requireComplete ? nil : Snapshot(items: [], changeCount: changeCount, isComplete: false)
         }
         var items: [NSPasteboardItem] = []
         var complete = true
