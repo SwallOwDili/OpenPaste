@@ -321,10 +321,14 @@ func runStorageRecoveryTests() {
             return DataDirectory.baseline(Archive(clips: [asynchronouslyLoaded]))
         })
         asynchronousStarted.wait()
-        check(asynchronousStore.initialLoading && asynchronousStore.changingDataDirectory && asynchronousStore.paused && !asynchronousStore.canModifyHistory && asynchronousStore.recordingPauseControl.action == .unavailable,
-              "asynchronous startup returns with independent loading, recording, and history mutation gates")
-        check(asynchronousStore.ingest(clip("must not enter an empty loading archive")) == nil,
-              "initial loading rejects capture into the temporary empty archive")
+        check(asynchronousStore.initialLoading && asynchronousStore.changingDataDirectory && !asynchronousStore.paused && !asynchronousStore.canModifyHistory &&
+              asynchronousStore.canRecordHistory && asynchronousStore.recordingPauseControl.action == .pause,
+              "asynchronous startup keeps recording while history mutation stays gated")
+        check(!asynchronousStore.redirectsShelfToSettings && asynchronousStore.shelfContentState == .loading,
+              "initial loading shows the shelf loading state instead of redirecting to Settings")
+        let recordedDuringLoad = asynchronousStore.ingest(clip("copied while history loads"))
+        check(recordedDuringLoad != nil && asynchronousStore.archive.clips.map(\.id) == [recordedDuringLoad!] && asynchronousStore.shelfContentState == .items,
+              "a copy during initial loading goes to the head of the shelf queue at once")
         asynchronousStore.save()
         var asynchronousImportRejected = false
         do { _ = try asynchronousStore.applyPasteImport(PasteImportResult()) }
@@ -333,7 +337,7 @@ func runStorageRecoveryTests() {
         asynchronousStore.changeDataDirectory(to: blockedInitialDestination)
         check(asynchronousImportRejected && asynchronousStore.root.standardizedFileURL == asynchronousRoot.standardizedFileURL &&
               !fm.fileExists(atPath: asynchronousRoot.appendingPathComponent("history.json").path) && !fm.fileExists(atPath: blockedInitialDestination.path),
-              "initial loading cannot save, import, or start a directory migration from the empty archive")
+              "initial loading cannot save, import, or start a directory migration from the partial queue")
         let normalStartupPasteboard = NSPasteboard.withUniqueName()
         defer { normalStartupPasteboard.releaseGlobally() }
         asynchronousStore.pauseBoundaryPasteboard = { normalStartupPasteboard }
@@ -346,15 +350,95 @@ func runStorageRecoveryTests() {
         check(flushDuration < 0.25 && asynchronousStore.initialLoading,
               "termination flush returns promptly instead of waiting for a read-only initial load")
         asynchronousStore.persistenceQueue.sync {}
-        check(asynchronousStore.initialLoading && asynchronousStore.archive.clips.isEmpty,
+        check(asynchronousStore.initialLoading && asynchronousStore.archive.clips.map(\.id) == [recordedDuringLoad!],
               "explicit queue draining cannot install history before the main completion runs")
         check(wait { !asynchronousStore.initialLoading }, "asynchronous initial load completes on the main thread")
-        check(asynchronousStore.archive.clips.map(\.id) == [asynchronouslyLoaded.id] && !asynchronousStore.paused && !asynchronousStore.changingDataDirectory,
-              "successful initial load installs the complete snapshot and releases only its loading pause")
+        check(asynchronousStore.archive.clips.map(\.id) == [recordedDuringLoad!, asynchronouslyLoaded.id] && !asynchronousStore.paused && !asynchronousStore.changingDataDirectory,
+              "successful initial load keeps the copy at the head and the restored history behind it")
+        check(wait { fm.fileExists(atPath: asynchronousRoot.appendingPathComponent("history.json").path) } &&
+              (try? HistoryStorage.read(from: asynchronousRoot.appendingPathComponent("history.json")))?.clips.map(\.id) == [recordedDuringLoad!, asynchronouslyLoaded.id],
+              "the merged history is saved once the whole history is in")
+        check(asynchronousStore.shelfContentState == .items && asynchronousStore.selected == recordedDuringLoad,
+              "completing initial load keeps the shelf on items with the selection unchanged")
         asynchronousStore.capture(force: true, pasteboard: normalStartupPasteboard)
         check(asynchronousStore.archive.clips.contains { $0.text == "current clipboard at normal async startup" },
               "normal asynchronous startup still permits the initial forced clipboard capture")
+        let capturedCurrentID = asynchronousStore.currentClipID
+        asynchronousStore.selected = asynchronouslyLoaded.id
+        asynchronousStore.alignSelectionAfterLoad()
+        check(capturedCurrentID != nil && asynchronousStore.selected == capturedCurrentID,
+              "post-load selection alignment prefers the current clipboard item when visible")
 
+        do {
+            // The shelf queue: copies at the head, restored batches at the tail, one authoritative merge at the end.
+            let queueRoot = sandbox.appendingPathComponent("initial-load-queue")
+            let board = Board(name: "常用")
+            var restoredNewest = clip("restored newest"); restoredNewest.created = Date().addingTimeInterval(-30)
+            var restoredWithBoard = clip("restored item with board and name"); restoredWithBoard.created = Date().addingTimeInterval(-60)
+            restoredWithBoard.boards = [board.id]; restoredWithBoard.userLabel = "自定义名"
+            var restoredStartup = clip("startup clipboard already in history"); restoredStartup.created = Date().addingTimeInterval(-90)
+            let firstDelivered = DispatchSemaphore(value: 0), releaseRest = DispatchSemaphore(value: 0)
+            let queueStore = Store(root: queueRoot, loadHistoryAsynchronously: true, initialHistoryBatchLoader: { _, onBatch in
+                onBatch([restoredNewest], [board], 3)
+                firstDelivered.signal()
+                releaseRest.wait()
+                onBatch([restoredWithBoard, restoredStartup], [board], 3)
+                return DataDirectory.baseline(Archive(clips: [restoredNewest, restoredWithBoard, restoredStartup], boards: [board]))
+            })
+            firstDelivered.wait()
+            check(wait { queueStore.archive.clips.map(\.id) == [restoredNewest.id] } && queueStore.restoredCount == 1 && queueStore.restoreTotal == 3 &&
+                  queueStore.initialLoading && queueStore.shelfContentState == .items && queueStore.archive.boards.map(\.id) == [board.id],
+                  "the first restored batch reaches the tail of the shelf queue before loading ends")
+            let copyOfRestored = queueStore.ingest(clip("restored item with board and name"))
+            let forcedStartup = queueStore.ingest(clip("startup clipboard already in history"), preserveExisting: true)
+            let freshCopy = queueStore.ingest(clip("brand new during load"))
+            check(copyOfRestored != nil && forcedStartup != nil && freshCopy != nil &&
+                  Array(queueStore.archive.clips.map(\.id).prefix(3)) == [freshCopy!, forcedStartup!, copyOfRestored!] && queueStore.archive.clips.last?.id == restoredNewest.id,
+                  "copies during loading go to the head while restored history stays at the tail")
+            check(!queueStore.canModifyHistory && queueStore.canRecordHistory, "copies are allowed during loading but edits are not")
+            queueStore.currentClipID = forcedStartup
+            queueStore.selected = forcedStartup
+            releaseRest.signal()
+            check(wait { !queueStore.initialLoading }, "batched initial load completes")
+            let finalIDs = queueStore.archive.clips.map(\.id)
+            let mergedCopy = queueStore.archive.clips.first { $0.id == restoredWithBoard.id }
+            check(finalIDs == [freshCopy!, restoredWithBoard.id, restoredNewest.id, restoredStartup.id],
+                  "a normal copy keeps its head place under the restored identity; a forced startup capture gives way to the restored item")
+            check(mergedCopy?.boards == [board.id] && mergedCopy?.userLabel == "自定义名",
+                  "the copy at the head keeps the restored item's boards and custom name")
+            check(queueStore.currentClipID == restoredStartup.id && queueStore.selected == restoredStartup.id,
+                  "current and selected clips follow a forced capture that gave way to the restored item")
+            check(Set(finalIDs).count == finalIDs.count, "no content appears twice after the merge")
+            let queueManifest = queueRoot.appendingPathComponent("history.json")
+            check(wait { fm.fileExists(atPath: queueManifest.path) } && (try? HistoryStorage.read(from: queueManifest))?.clips.map(\.id) == finalIDs,
+                  "the merged queue is written once after the whole history is in")
+        }
+        do {
+            // Real on-disk reads: batches arrive in manifest order (small first, then larger), parallel reads return
+            // the same archive as a whole read, and a missing attachment still fails the read.
+            let batchRoot = sandbox.appendingPathComponent("batched-parallel-read")
+            let base = Date()
+            let many = (0..<620).map { index -> Clip in var item = clip("batched clip \(index)"); item.created = base.addingTimeInterval(-Double(index)); return item }
+            let manifest = batchRoot.appendingPathComponent("history.json")
+            try HistoryStorage.write(Archive(clips: many), to: manifest)
+            var batchSizes: [Int] = [], streamed: [UUID] = [], totals: Set<Int> = []
+            let whole = try HistoryStorage.readSnapshot(from: manifest) { clips, _, total in
+                batchSizes.append(clips.count); streamed += clips.map(\.id); totals.insert(total)
+            }
+            check(batchSizes == [HistoryStorage.firstBatchSize, HistoryStorage.batchSize, 620 - HistoryStorage.firstBatchSize - HistoryStorage.batchSize] && totals == [620],
+                  "attachments are delivered in a small first batch and then larger batches with the manifest total")
+            check(streamed == many.map(\.id) && whole.archive.clips.map(\.id) == many.map(\.id) &&
+                  zip(whole.archive.clips, many).allSatisfy { $0.parts == $1.parts },
+                  "batched parallel reads keep manifest order and attachment bytes")
+            let victim = batchRoot.appendingPathComponent("blobs").appendingPathComponent(HistoryStorage.digest(many[300].parts[0][0].data))
+            try fm.removeItem(at: victim)
+            var deliveredBeforeFailure = 0
+            var failureMessage = ""
+            do { _ = try HistoryStorage.readSnapshot(from: manifest) { clips, _, _ in deliveredBeforeFailure += clips.count } }
+            catch { failureMessage = error.localizedDescription }
+            check(failureMessage.contains("缺失") && deliveredBeforeFailure == HistoryStorage.firstBatchSize,
+                  "a missing attachment fails the read after the batches before it were delivered")
+        }
         let pauseOverlapRoot = sandbox.appendingPathComponent("pause-ending-during-initial-load")
         let pauseOverlapStarted = DispatchSemaphore(value: 0)
         let releasePauseOverlap = DispatchSemaphore(value: 0)
@@ -371,13 +455,14 @@ func runStorageRecoveryTests() {
         pauseOverlapPasteboard.setString("clipboard copied during overlapping user pause", forType: .string)
         pauseOverlapStore.setUserPaused(true)
         pauseOverlapStore.setUserPaused(false)
-        check(pauseOverlapStore.paused, "initial loading remains paused after an overlapping user pause expires")
+        check(!pauseOverlapStore.paused, "recording resumes during loading once an overlapping user pause ends")
         releasePauseOverlap.signal()
         pauseOverlapStore.flush()
         check(wait { !pauseOverlapStore.initialLoading }, "initial load completes after an overlapping user pause")
+        check(pauseOverlapStore.shelfContentState == .empty, "completing initial load on an empty archive shows the empty shelf state")
         pauseOverlapStore.capture(force: true, pasteboard: pauseOverlapPasteboard)
         check(!pauseOverlapStore.archive.clips.contains { $0.text == "clipboard copied during overlapping user pause" },
-              "initial completion cannot force-capture content from a user pause that ended during loading")
+              "content copied during a user pause stays unrecorded after the pause ends during loading")
         pauseOverlapPasteboard.clearContents()
         pauseOverlapPasteboard.setString("clipboard copied after overlapping pauses ended", forType: .string)
         pauseOverlapStore.capture(pasteboard: pauseOverlapPasteboard)
@@ -392,12 +477,18 @@ func runStorageRecoveryTests() {
         let failedInitialStore = Store(root: failedInitialRoot, loadHistoryAsynchronously: true, initialHistoryLoader: { _ in
             throw PasteImport.failure("injected slow-load failure")
         })
+        let emptyCapturePasteboard = NSPasteboard.withUniqueName()
+        defer { emptyCapturePasteboard.releaseGlobally() }
+        emptyCapturePasteboard.clearContents()
+        failedInitialStore.capturePasteboard = { emptyCapturePasteboard }
         failedInitialStore.start()
         check(wait { !failedInitialStore.initialLoading }, "failed asynchronous initial load completes")
         let failedInitialHashAfterLoad = HistoryStorage.digest(try Data(contentsOf: failedInitialManifest))
         check(!failedInitialStore.canModifyHistory && failedInitialStore.recordingPauseControl.action == .retryLoad && failedInitialStore.archive.clips.isEmpty &&
               failedInitialHashAfterLoad == failedInitialHash,
               "initial load failure preserves disk history and the existing retry-read protection")
+        check(!failedInitialStore.redirectsShelfToSettings && failedInitialStore.shelfContentState == .loadFailed(failedInitialStore.recordingPauseControl.status),
+              "initial load failure surfaces the error in the shelf without redirecting to Settings")
         failedInitialStore.start()
         check(failedInitialStore.timer == nil && failedInitialStore.syncTimer == nil,
               "a start request remains deferred while initial history is unreadable")
@@ -405,6 +496,8 @@ func runStorageRecoveryTests() {
         check(wait { !failedInitialStore.hasHistoryLoadFailure }, "normal retry succeeds after an injected initial load failure")
         check(failedInitialStore.archive.clips.map(\.id) == [protectedInitial.id] && failedInitialStore.timer != nil && failedInitialStore.syncTimer != nil,
               "successful retry installs protected history before fulfilling the deferred start")
+        check(failedInitialStore.shelfContentState == .items && failedInitialStore.selected != nil,
+              "successful retry transitions the shelf out of loadFailed into selectable items")
         failedInitialStore.timer?.invalidate(); failedInitialStore.timer = nil
         failedInitialStore.syncTimer?.invalidate(); failedInitialStore.syncTimer = nil
 
@@ -416,6 +509,7 @@ func runStorageRecoveryTests() {
         let switchRecoveryStore = Store(root: switchRecoverySource, loadHistoryAsynchronously: true, initialHistoryLoader: { _ in
             throw PasteImport.failure("injected source read failure")
         })
+        switchRecoveryStore.capturePasteboard = { emptyCapturePasteboard }
         switchRecoveryStore.start()
         check(wait { !switchRecoveryStore.initialLoading && switchRecoveryStore.hasHistoryLoadFailure },
               "directory recovery fixture reaches protected failed-load state")
@@ -423,6 +517,8 @@ func runStorageRecoveryTests() {
         let readableRecoveryClip = clip("history from selected readable directory")
         try HistoryStorage.write(Archive(clips: [readableRecoveryClip]), to: readableRecoveryRoot.appendingPathComponent("history.json"))
         switchRecoveryStore.changeDataDirectory(to: readableRecoveryRoot)
+        check(switchRecoveryStore.redirectsShelfToSettings,
+              "active data directory migration still redirects shelf presentation to Settings")
         check(wait(8) { !switchRecoveryStore.changingDataDirectory },
               "switching away from an unreadable initial directory completes")
         check(switchRecoveryStore.root.standardizedFileURL == readableRecoveryRoot.standardizedFileURL &&
@@ -449,9 +545,10 @@ func runStorageRecoveryTests() {
         })
         automaticRecoveryStarted.wait()
         automaticRecoveryStore.initialDirectoryLoadFailed = true
+        automaticRecoveryStore.capturePasteboard = { emptyCapturePasteboard }
         automaticRecoveryStore.start()
-        check(automaticRecoveryStore.syncTimer == nil && automaticRecoveryStore.timer == nil,
-              "initial loading never starts polling or capture timers")
+        check(automaticRecoveryStore.timer != nil,
+              "initial loading starts capture so copies are recorded during the load")
         releaseAutomaticRecoveryFailure.signal()
         check(wait { !automaticRecoveryStore.initialLoading && automaticRecoveryStore.hasHistoryLoadFailure },
               "automatic recovery fixture reaches protected failed-load state")

@@ -94,6 +94,36 @@ private final class SaveGeneration {
     func next() -> Int { lock.lock(); defer { lock.unlock() }; value += 1; return value }
     func isCurrent(_ generation: Int) -> Bool { lock.lock(); defer { lock.unlock() }; return generation == value }
 }
+enum ShelfContentState: Equatable {
+    case loading
+    case loadFailed(String)
+    case empty
+    case items
+}
+/// Restored batches waiting for the main thread. Batches arriving faster than the main thread applies them are
+/// coalesced, so a fast warm read does not publish the whole history dozens of times.
+private final class RestoreBuffer {
+    private let lock = NSLock()
+    private var clips: [Clip] = []
+    private var boards: [Board]?
+    private var total = 0
+    private var scheduled = false
+    /// Returns true when the caller must schedule a drain.
+    func add(_ batch: [Clip], boards: [Board], total: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        clips.append(contentsOf: batch); self.boards = boards; self.total = total
+        if scheduled { return false }
+        scheduled = true
+        return true
+    }
+    func drain() -> (clips: [Clip], boards: [Board]?, total: Int) {
+        lock.lock(); defer { lock.unlock() }
+        let result = (clips, boards, total)
+        clips = []; boards = nil; scheduled = false
+        return result
+    }
+    func reset() { _ = drain() }
+}
 final class Store: ObservableObject {
     @Published var archive = Archive() { didSet { rebuildSources(); refreshResults() } }
     @Published var paused = false
@@ -104,6 +134,29 @@ final class Store: ObservableObject {
     var historyModificationNotice: String { initialLoading ? "正在读取历史，请稍后再试" : (hasHistoryLoadFailure ? "请先恢复历史读取，再修改内容" : "正在处理数据，请稍后再试") }
     var hasHistoryLoadFailure: Bool { pauseReasons.loadFailure != nil }
     var canModifyHistory: Bool { !initialLoading && !hasHistoryLoadFailure && !changingDataDirectory && !importingPaste }
+    /// New clipboard content may be recorded while the initial history load runs: it goes to the head of the shelf queue
+    /// in memory and is merged and saved once the whole history is in.
+    var canRecordHistory: Bool { canModifyHistory || (initialLoading && !hasHistoryLoadFailure && !importingPaste) }
+    /// Only migrating or switching the data directory in Settings should redirect shelf presentation there;
+    /// startup history loading shows its status in the shelf instead.
+    var redirectsShelfToSettings: Bool { changingDataDirectory && !initialLoading }
+    var shelfContentState: ShelfContentState {
+        if initialLoading && archive.clips.isEmpty { return .loading }
+        if !filtered.isEmpty { return .items }
+        if hasHistoryLoadFailure && archive.clips.isEmpty { return .loadFailed(recordingPauseControl.status) }
+        return .empty
+    }
+    /// Restored history received so far and the manifest's total, for the "reading earlier history" hint.
+    @Published private(set) var restoredCount = 0
+    @Published private(set) var restoreTotal = 0
+    /// Clips recorded while the initial load runs (the head of the shelf queue).
+    private var loadSessionIDs: Set<UUID> = []
+    /// Of those, forced captures of the clipboard current at startup: an equal older item wins over them.
+    private var loadSessionPreserved: Set<UUID> = []
+    /// Restored clips in manifest order (the tail of the shelf queue); main thread only.
+    private var restoredSoFar: [Clip] = []
+    /// Batches handed over by the persistence queue and not yet applied on the main thread.
+    private let restoreBuffer = RestoreBuffer()
     var recordingPauseControl: RecordingPauseControl { pauseReasons.control }
     @Published var translating = false
     @Published var translationStatus = "" { didSet { translationStatusGeneration &+= 1 } }
@@ -194,7 +247,6 @@ final class Store: ObservableObject {
     var pauseBoundaryPasteboard: () -> NSPasteboard = { .general }
     private var resumeBoundary: (name: NSPasteboard.Name, change: Int)?
     private var persistedPauseExpiryPending = false
-    private var freezeInitialResume = false
     @Published var root: URL
     @Published var initialLoading = false
     @Published var changingDataDirectory = false
@@ -209,7 +261,7 @@ final class Store: ObservableObject {
     /// Automatic reads of a synchronized folder (poll, failed-load retry) wait longer after each failure.
     var syncBackoff = SyncRetryBackoff()
     var initialDirectoryLoadFailed = false
-    private var storageRetryInFlight = false
+    @Published private(set) var storageRetryInFlight = false
     // Recording stays paused after a failed save, and only a save can clear that pause. Retry on a
     // growing delay so a transient failure (such as a momentarily full disk) cannot pause recording for good.
     private var storageRetryTimer: Timer?
@@ -231,7 +283,8 @@ final class Store: ObservableObject {
     private var deferredInitialStart: (source: ClipboardCaptureSource?, changeCount: Int?)?
     init(root: URL? = nil, ephemeral: Bool = false, defaults: UserDefaults? = nil, deviceID: String? = nil,
          loadHistoryAsynchronously: Bool = false,
-         initialHistoryLoader: ((URL) throws -> SyncSnapshot)? = nil) {
+         initialHistoryLoader: ((URL) throws -> SyncSnapshot)? = nil,
+         initialHistoryBatchLoader: ((URL, (_ clips: [Clip], _ boards: [Board], _ total: Int) -> Void) throws -> SyncSnapshot)? = nil) {
         let persistsPreferences = root == nil && !ephemeral
         self.ephemeral = ephemeral
         self.usePreferences = persistsPreferences
@@ -264,8 +317,7 @@ final class Store: ObservableObject {
                     changingDataDirectory = true
                     directoryStatus = "正在读取历史…"
                     directoryProgress = ImportProgress(phase: "正在读取历史", completed: 0, total: 0)
-                    pauseReasons.beginTemporaryPause()
-                    paused = pauseReasons.isPaused
+                    // Recording continues while history loads: new clips go to the head of the shelf queue in memory.
                 } else {
                     let file = self.root.appendingPathComponent("history.json")
                     if DataDirectory.usesSync(self.root) || FileManager.default.fileExists(atPath: file.path) {
@@ -288,20 +340,41 @@ final class Store: ObservableObject {
         rebuildSources()
         refreshResults()
         if asynchronousInitialLoad, initialLoading {
-            beginInitialHistoryLoad(using: initialHistoryLoader ?? Self.loadInitialHistory)
+            if let initialHistoryLoader { beginInitialHistoryLoad(using: { url, _ in try initialHistoryLoader(url) }) }
+            else { beginInitialHistoryLoad(using: initialHistoryBatchLoader ?? Self.loadInitialHistory) }
         }
     }
-    private static func loadInitialHistory(from root: URL) throws -> SyncSnapshot {
-        var snapshot = try DataDirectory.load(root)
-        if DataDirectory.usesSync(root), let cached = try DataDirectory.cached(root) { snapshot = DataDirectory.merge(snapshot, cached) }
+    private static func loadInitialHistory(from root: URL, onBatch: (_ clips: [Clip], _ boards: [Board], _ total: Int) -> Void) throws -> SyncSnapshot {
+        // A synchronized folder merges several manifests first; its history reaches the queue in one piece at the end.
+        let synchronized = DataDirectory.usesSync(root)
+        var snapshot = try synchronized
+            ? DataDirectory.load(root)
+            : withoutActuallyEscaping(onBatch) { try DataDirectory.load(root, onBatch: $0) }
+        if synchronized, let cached = try DataDirectory.cached(root) { snapshot = DataDirectory.merge(snapshot, cached) }
         return snapshot
     }
-    private func beginInitialHistoryLoad(using loader: @escaping (URL) throws -> SyncSnapshot) {
+    private static func loadInitialHistory(from root: URL) throws -> SyncSnapshot {
+        try loadInitialHistory(from: root, onBatch: { _, _, _ in })
+    }
+    private func beginInitialHistoryLoad(using loader: @escaping (URL, (_ clips: [Clip], _ boards: [Board], _ total: Int) -> Void) throws -> SyncSnapshot) {
         let folder = root
         let generation = directoryMutation
+        let buffer = restoreBuffer
+        buffer.reset()
+        loadStartedAt = ProcessInfo.processInfo.systemUptime
+        firstBatchRecorded = false
         persistenceQueue.async { [weak self] in
             let finishLoad = AcceptanceMetrics.begin("history.initial-load.background")
-            let result = Result { try loader(folder) }
+            var firstBatch = true
+            let result = Result { try loader(folder) { clips, boards, total in
+                guard buffer.add(clips, boards: boards, total: total) else { return }
+                // The first batch shows at once; later ones are applied at most every 100 ms.
+                let delay: TimeInterval = firstBatch ? 0 : 0.1
+                firstBatch = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.applyRestoredBatches(folder: folder, generation: generation)
+                }
+            } }
             let cached: SyncSnapshot?
             if case .failure = result, DataDirectory.isCloud(folder) { cached = try? DataDirectory.cached(folder) }
             else { cached = nil }
@@ -312,17 +385,21 @@ final class Store: ObservableObject {
                 let finishInstall = AcceptanceMetrics.begin("history.initial-install")
                 defer { finishInstall() }
                 var loaded = false
+                var recordedDuringLoad = false
                 switch result {
                 case .success(let snapshot):
+                    buffer.reset()
                     self.syncBaseline = snapshot
-                    self.installLoadedArchive(snapshot.archive)
+                    recordedDuringLoad = self.installLoadedArchive(snapshot.archive)
                     self.initialDirectoryLoadFailed = false
                     self.directoryStatus = DataDirectory.usesSync(folder) ? "已读取 iCloud 历史；上传与下载由系统完成。" : ""
                     loaded = true
                 case .failure(let error):
+                    // Whatever arrived stays visible and read-only; recording pauses until a retry reads everything.
+                    self.applyRestoredBatches(folder: folder, generation: generation)
                     if let cached {
                         self.syncBaseline = cached
-                        self.installLoadedArchive(cached.archive)
+                        self.installLoadedArchive(cached.archive, keepSession: true)
                     }
                     self.setRecordingLoadFailure(error.localizedDescription)
                     self.directoryStatus = ""
@@ -330,17 +407,104 @@ final class Store: ObservableObject {
                         self.directoryStatus = "等待同步：\(error.localizedDescription)"
                         self.initialDirectoryLoadFailed = true
                     }
+                    // Stop the capture started during loading; a successful retry starts it again.
+                    self.timer?.invalidate(); self.timer = nil
+                    self.syncTimer?.invalidate(); self.syncTimer = nil
                 }
                 self.initialLoading = false
                 self.changingDataDirectory = false
                 self.directoryProgress = ImportProgress(phase: "", completed: 0, total: 0)
-                self.pauseReasons.endTemporaryPause()
-                let freezeOnResume = self.freezeInitialResume || self.persistedPauseExpiryPending
-                self.freezeInitialResume = false
-                self.refreshPauseState(freezeOnResume: freezeOnResume)
-                if loaded { self.resumeDeferredInitialStart() }
+                self.recordLoadDiagnostic("history.restore-done", [
+                    "outcome": loaded ? "loaded" : "failed", "clips": String(self.archive.clips.count),
+                    "recorded-during-load": recordedDuringLoad ? "yes" : "no"])
+                if loaded {
+                    // Capture already started during loading; nothing is left to resume.
+                    self.deferredInitialStart = nil
+                    if recordedDuringLoad { self.save() }
+                    self.alignSelectionAfterLoad()
+                }
                 else if self.initialDirectoryLoadFailed, self.deferredInitialStart != nil { self.ensureSyncTimer() }
             }
+        }
+    }
+    /// Applies the restored batches waiting in the buffer: they join the tail of the shelf queue.
+    private func applyRestoredBatches(folder: URL, generation: Int) {
+        let pending = restoreBuffer.drain()
+        guard initialLoading, root.standardizedFileURL == folder.standardizedFileURL, directoryMutation == generation,
+              !pending.clips.isEmpty || pending.boards != nil else { return }
+        let finishApply = AcceptanceMetrics.begin("history.restore-batch"); defer { finishApply() }
+        restoredSoFar.append(contentsOf: pending.clips)
+        restoredCount = restoredSoFar.count
+        restoreTotal = pending.total
+        applyQueue(restoredSoFar, boards: pending.boards ?? archive.boards, prune: false)
+        if !firstBatchRecorded {
+            firstBatchRecorded = true
+            recordLoadDiagnostic("history.restore-first", ["clips": String(restoredCount), "total": String(restoreTotal)])
+        }
+    }
+    private var loadStartedAt: TimeInterval = 0
+    private var firstBatchRecorded = false
+    /// Startup read timings for the local diagnostic log (counts and durations only, never content).
+    private func recordLoadDiagnostic(_ event: String, _ fields: [String: String]) {
+        #if !OPENPASTE_TESTING
+        var fields = fields
+        fields["ms"] = String(Int((ProcessInfo.processInfo.systemUptime - loadStartedAt) * 1000))
+        AppDiagnostics.record(event, fields)
+        #endif
+    }
+    private struct ContentKey: Hashable { let kind: String; let text: String; let bytes: Int }
+    /// Cheap key compared before the fingerprint, so restored clips are hashed only when they may match a recorded one.
+    private static func contentKey(_ clip: Clip) -> ContentKey { ContentKey(kind: clip.kind, text: clip.text, bytes: clip.byteCount) }
+    /// The shelf queue: clips recorded during loading at the head, `restored` history at the tail. A recorded clip equal
+    /// to a restored one keeps its place at the head and takes the restored clip's identity, boards and name, as a new
+    /// copy of an existing item does; a forced capture of the startup clipboard gives way to the restored item instead.
+    private func queueMerging(_ restored: [Clip]) -> (clips: [Clip], adopted: [UUID: UUID], dropped: [UUID: UUID]) {
+        var head = archive.clips.filter { loadSessionIDs.contains($0.id) }
+        guard !head.isEmpty else { return (restored, [:], [:]) }
+        var candidates: [ContentKey: [Int]] = [:]
+        for (index, clip) in head.enumerated() { candidates[Self.contentKey(clip), default: []].append(index) }
+        var droppedHead = Set<Int>()
+        var adopted: [UUID: UUID] = [:], dropped: [UUID: UUID] = [:]
+        var tail: [Clip] = []
+        tail.reserveCapacity(restored.count)
+        for item in restored {
+            guard let indexes = candidates[Self.contentKey(item)],
+                  let index = indexes.first(where: { !droppedHead.contains($0) && head[$0].fingerprint == item.fingerprint }) else { tail.append(item); continue }
+            let recordedID = head[index].id
+            if loadSessionPreserved.contains(recordedID) {
+                droppedHead.insert(index); dropped[recordedID] = item.id
+                tail.append(item)
+                continue
+            }
+            if recordedID != item.id { adopted[recordedID] = item.id; head[index].id = item.id }
+            for board in item.boards where !head[index].boards.contains(board) { head[index].boards.append(board) }
+            if head[index].userLabel == nil, let label = item.userLabel {
+                head[index].userLabel = label
+                if !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { head[index].title = item.title }
+            }
+            // A clip matches at most one recorded head item.
+            candidates[Self.contentKey(item)] = indexes.filter { $0 != index }
+        }
+        let kept = head.enumerated().filter { !droppedHead.contains($0.offset) }.map(\.element)
+        return (kept + tail, adopted, dropped)
+    }
+    /// Publishes the shelf queue for `restored` and carries the current, selected and queued clips across identity changes.
+    private func applyQueue(_ restored: [Clip], boards: [Board], prune: Bool) {
+        let merged = queueMerging(restored)
+        for (from, to) in merged.adopted {
+            loadSessionIDs.remove(from); loadSessionIDs.insert(to)
+            if loadSessionPreserved.remove(from) != nil { loadSessionPreserved.insert(to) }
+        }
+        for from in merged.dropped.keys { loadSessionIDs.remove(from); loadSessionPreserved.remove(from) }
+        let remap = merged.adopted.merging(merged.dropped) { first, _ in first }
+        let previousSelection = selected
+        if let id = currentClipID, let target = remap[id] { currentClipID = target }
+        let next = Archive(clips: merged.clips, boards: boards)
+        archive = prune ? prunedArchive(next) : next
+        if let id = previousSelection, let target = remap[id], visibleIndexByID[target] != nil { selected = target }
+        if !remap.isEmpty {
+            selection = Set(selection.map { remap[$0] ?? $0 }).intersection(visibleIndexByID.keys)
+            pasteQueue = pasteQueue.map { remap[$0] ?? $0 }
         }
     }
     func resumeDeferredInitialStart() {
@@ -348,6 +512,10 @@ final class Store: ObservableObject {
               let deferred = deferredInitialStart else { return }
         deferredInitialStart = nil
         start(initialSource: deferred.source, initialChangeCount: deferred.changeCount)
+    }
+    func alignSelectionAfterLoad() {
+        if let target = currentClipID, visibleIndexByID[target] != nil { selected = target }
+        else if selected == nil { selected = visibleClips.first?.id }
     }
     func deviceIDForPersistence() -> String {
         if let injectedDeviceID { return injectedDeviceID }
@@ -430,9 +598,17 @@ final class Store: ObservableObject {
     }
     private func refreshResults() {
         filterPasses += 1
+        // Read every filter once: each @Published getter goes through key-path machinery, which dominated filtering
+        // large histories when it ran per clip.
+        let board = board, kind = kind, sourceFilter = sourceFilter, query = query
+        let anyKind = kind == "全部", anySource = sourceFilter == "全部来源"
+        let todayOnly = todayOnly
+        let dateRange: (start: Date, end: Date)? = dateRangeEnabled
+            ? (Calendar.current.startOfDay(for: startDate), Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: endDate))!)
+            : nil
         visibleClips = archive.clips.filter { c in
-            (board == nil || c.boards.contains(board!)) && (kind == "全部" || c.kind == kind) &&
-            (sourceFilter == "全部来源" || c.source == sourceFilter) && (!todayOnly || Calendar.current.isDateInToday(c.created)) && (!dateRangeEnabled || (c.created >= Calendar.current.startOfDay(for: startDate) && c.created < Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: endDate))!)) &&
+            (board == nil || c.boards.contains(board!)) && (anyKind || c.kind == kind) &&
+            (anySource || c.source == sourceFilter) && (!todayOnly || Calendar.current.isDateInToday(c.created)) && (dateRange.map { c.created >= $0.start && c.created < $0.end } ?? true) &&
             (query.isEmpty || c.title.localizedCaseInsensitiveContains(query) || c.text.localizedCaseInsensitiveContains(query) || c.source.localizedCaseInsensitiveContains(query) || (c.ocrText?.localizedCaseInsensitiveContains(query) ?? false) || (c.linkTitle?.localizedCaseInsensitiveContains(query) ?? false) || (c.userLabel?.localizedCaseInsensitiveContains(query) ?? false))
         }
         if reverseHistory { visibleClips.reverse() }
@@ -609,23 +785,27 @@ final class Store: ObservableObject {
     }
     func start(initialSource: ClipboardCaptureSource? = nil, initialChangeCount: Int? = nil) {
         guard !ephemeral else { return }
-        if initialLoading {
-            deferredInitialStart = (initialSource, initialChangeCount)
-            return
-        }
         if hasHistoryLoadFailure {
             deferredInitialStart = (initialSource, initialChangeCount)
             if initialDirectoryLoadFailed { ensureSyncTimer() }
             return
         }
-        let pasteboard = NSPasteboard.general
+        // While the initial load runs, capture starts at once; remembering the request lets a retry start it again
+        // should the load fail.
+        if initialLoading { deferredInitialStart = (initialSource, initialChangeCount) }
+        let pasteboard = capturePasteboard()
         let source = initialChangeCount == pasteboard.changeCount ? initialSource : nil
         capture(force: true, pasteboard: pasteboard, sourceOverride: source)
         ensureSyncTimer()
         guard timer == nil else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in self?.capture() }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.capture(pasteboard: self.capturePasteboard())
+        }
         if let timer = timer { RunLoop.main.add(timer, forMode: .common) }
     }
+    /// The pasteboard that recording polls; replaceable for tests.
+    var capturePasteboard: () -> NSPasteboard = { .general }
     private func ensureSyncTimer() {
         guard syncTimer == nil else { return }
         syncTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.runSyncTimerAction() }
@@ -641,7 +821,6 @@ final class Store: ObservableObject {
         pollDirectory()
     }
     func setUserPaused(_ value: Bool) {
-        if initialLoading, pauseReasons.userPaused, !value { freezeInitialResume = true }
         pauseReasons.setUserPaused(value)
         refreshPauseState()
     }
@@ -696,12 +875,14 @@ final class Store: ObservableObject {
                     switch result {
                     case .success(let snapshot):
                         self.syncBaseline = snapshot
-                        self.installLoadedArchive(snapshot.archive)
+                        let recordedDuringLoad = self.installLoadedArchive(snapshot.archive)
                         self.initialDirectoryLoadFailed = false
                         self.setRecordingLoadFailure(nil)
                         self.message = self.storageDescription
                         self.directoryStatus = DataDirectory.usesSync(folder) ? "已读取 iCloud 历史；上传与下载由系统完成。" : ""
                         self.resumeDeferredInitialStart()
+                        if recordedDuringLoad { self.save() }
+                        self.alignSelectionAfterLoad()
                     case .failure(let error): self.setRecordingLoadFailure(error.localizedDescription)
                     }
                 }
@@ -711,17 +892,31 @@ final class Store: ObservableObject {
             save()
         }
     }
-    func installLoadedArchive(_ loaded: Archive) {
+    /// Installs a loaded archive. Clips recorded while the initial load ran stay at the head (see `queueMerging`).
+    /// Returns whether there were such clips, which the caller saves once saving is allowed again.
+    @discardableResult func installLoadedArchive(_ loaded: Archive, keepSession: Bool = false) -> Bool {
         applyingImport = true
         defer { applyingImport = false }
         undoItems.removeAll()
-        currentClipID = nil
+        let recorded = !loadSessionIDs.isEmpty
+        if !recorded { currentClipID = nil }
         deletedCurrentChange = nil
         deletedCurrentID = nil
         storageLimitMB = max(storageLimitMB, (loaded.clips.reduce(0) { $0 + $1.byteCount } + 1048575) / 1048576)
         if limit != 0 { limit = max(limit, loaded.clips.filter { $0.boards.isEmpty }.count) }
-        archive = prunedArchive(loaded)
+        if recorded {
+            restoredSoFar = loaded.clips
+            // A cached fallback after a failed load stays unpruned: the full history is still unknown.
+            applyQueue(loaded.clips, boards: loaded.boards, prune: !keepSession)
+        } else {
+            archive = prunedArchive(loaded)
+        }
         discardMissingQueueItems()
+        if !keepSession {
+            loadSessionIDs = []; loadSessionPreserved = []; restoredSoFar = []
+            restoredCount = 0; restoreTotal = 0
+        }
+        return recorded
     }
     func persistStorageLimitPreference() {
         if usePreferences { configurationDefaults?.set(storageLimitMB, forKey: "storageLimitMB") }
@@ -868,7 +1063,7 @@ final class Store: ObservableObject {
         if generation == captureGeneration { currentClipID = id; captureNotice = id == nil ? "历史容量已满，未保存当前内容" : "" }
     }
     @discardableResult func ingest(_ clip: Clip, preserveExisting: Bool = false) -> UUID? {
-        guard canModifyHistory else { return nil }
+        guard canRecordHistory else { return nil }
         var new = clip
         new.cachedDigest = new.fingerprint
         var items = archive.clips
@@ -882,6 +1077,16 @@ final class Store: ObservableObject {
             if let label = old.userLabel, !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { new.title = old.title }
         }
         items.append(new); items.sort { $0.created > $1.created }
+        if initialLoading {
+            // The head of the shelf queue: kept in memory, merged with the restored history and saved once all of it is in.
+            // Retention limits wait for the whole history, so nothing restored later is pruned against a partial list.
+            loadSessionIDs.insert(new.id)
+            if preserveExisting { loadSessionPreserved.insert(new.id) }
+            archive = Archive(clips: items, boards: archive.boards)
+            discardMissingQueueItems()
+            if new.kind == "链接", networkPreviews, !ephemeral { enrichLink(new) }
+            return new.id
+        }
         // One assignment: prune before publishing instead of publishing, then pruning and publishing again.
         archive = prunedArchive(Archive(clips: items, boards: archive.boards))
         discardMissingQueueItems(); save()

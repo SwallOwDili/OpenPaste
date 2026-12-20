@@ -357,7 +357,7 @@ extension Controller {
             }
         }
     }
-    func createText() { var clip = Clip(source: "OpenPaste", sourceID: Bundle.main.bundleIdentifier ?? "", kind: "文字", title: "新建文字", text: "", parts: []); clip.parts = [[ClipPart(type: "public.utf8-plain-text", data: Data())]]; edit(clip) }
+    func createText() { guard store.canModifyHistory else { showToast(store.historyModificationNotice); return }; var clip = Clip(source: "OpenPaste", sourceID: Bundle.main.bundleIdentifier ?? "", kind: "文字", title: "新建文字", text: "", parts: []); clip.parts = [[ClipPart(type: "public.utf8-plain-text", data: Data())]]; edit(clip) }
     func rotate(_ clip: Clip) {
         let expectedFingerprint = clip.fingerprint
         store.captureQueue.async { [weak self] in

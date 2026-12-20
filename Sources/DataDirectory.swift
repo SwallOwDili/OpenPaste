@@ -168,14 +168,16 @@ enum DataDirectory {
         for (id, revision) in baseline.index.boards where !revision.deleted && !boardIDs.contains(id) { next.index.boards[id] = SyncRevision(time: max(time, revision.time + 0.000001), deleted: true, signature: "") }
         return next
     }
-    static func load(_ root: URL) throws -> SyncSnapshot {
-        try load(root, manifestFiles: manifests(root))
+    static func load(_ root: URL, onBatch: ((_ clips: [Clip], _ boards: [Board], _ total: Int) -> Void)? = nil) throws -> SyncSnapshot {
+        try load(root, manifestFiles: manifests(root), onBatch: onBatch)
     }
-    private static func load(_ root: URL, manifestFiles files: [URL]) throws -> SyncSnapshot {
+    /// Only a single local `history.json` is delivered in batches; synchronized manifests are merged first and
+    /// delivered whole by the caller.
+    private static func load(_ root: URL, manifestFiles files: [URL], onBatch: ((_ clips: [Clip], _ boards: [Board], _ total: Int) -> Void)? = nil) throws -> SyncSnapshot {
         if files.isEmpty {
             let url = root.appendingPathComponent("history.json")
             try ready(url)
-            return try FileManager.default.fileExists(atPath: url.path) ? baseline(HistoryStorage.read(from: url)) : baseline(Archive())
+            return try FileManager.default.fileExists(atPath: url.path) ? baseline(HistoryStorage.readSnapshot(from: url, onBatch: onBatch).archive) : baseline(Archive())
         }
         var snapshot = baseline(Archive())
         for file in files {
