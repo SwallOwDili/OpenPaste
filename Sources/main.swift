@@ -493,7 +493,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPop
     func showShelf(activating: Bool = true) {
         let finishTiming = AcceptanceMetrics.begin("shelf.show"); defer { finishTiming() }
         guard prepareShelfPresentation({ [weak self] in self?.showShelf(activating: activating) }) else { return }
-        guard !store.changingDataDirectory else { openSettings(); return }
+        guard !store.redirectsShelfToSettings else { openSettings(); return }
         shelfPresentation += 1
         pendingOutsideClick = false
         pendingApplicationSwitch = false
@@ -1074,6 +1074,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPop
         presentAlert(alert) { [weak self] response in if response == .alertFirstButtonReturn { self?.store.removeBoard(board.id) } }
     }
     func newBoard() {
+        guard store.canModifyHistory else { showToast(store.historyModificationNotice); return }
         let alert = NSAlert(); alert.messageText = "新建收藏板"
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24)); field.placeholderString = "例如：常用文案"
         alert.accessoryView = field; alert.addButton(withTitle: "创建"); alert.addButton(withTitle: "取消")
@@ -1213,7 +1214,7 @@ struct ShelfView: View {
                     TextField("搜索文字、链接或来源", text: $draftQuery).textFieldStyle(.plain).focused($searchFocused).frame(width: 190)
                     if !draftQuery.isEmpty { Button { draftQuery = ""; store.query = ""; store.searchFocused = true } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }.buttonStyle(.plain).help("清空搜索") }
                     else { Text("⌘F").font(.system(size: 10)).foregroundStyle(.tertiary).frame(height: 14) }
-                    Text(store.paused ? store.recordingPauseControl.status : (store.query.isEmpty && !store.filtersActive ? "\(store.filtered.count) 条" : "\(store.filtered.count) 条结果"))
+                    Text(store.initialLoading ? "正在读取历史…" : (store.paused ? store.recordingPauseControl.status : (store.query.isEmpty && !store.filtersActive ? "\(store.filtered.count) 条" : "\(store.filtered.count) 条结果")))
                         .font(.system(size: 11)).foregroundStyle(store.paused ? Color.orange : Color.secondary).lineLimit(1).fixedSize()
                     filterButton
                     Button { resetSearch(); store.searchExpanded = false; store.searchFocused = false; Controller.shared.panel.makeFirstResponder(Controller.shared.panel.contentView) } label: { Image(systemName: "xmark").font(.system(size: 10)).foregroundStyle(.secondary) }.buttonStyle(.plain).help("退出搜索 · Esc")
@@ -1248,12 +1249,12 @@ struct ShelfView: View {
                             }
                         }
                 }
-                Button(action: { Controller.shared.newBoard() }) { Image(systemName: "plus") }.buttonStyle(.plain).help("新建收藏板")
+                Button(action: { Controller.shared.newBoard() }) { Image(systemName: "plus") }.buttonStyle(.plain).help("新建收藏板").disabled(!store.canModifyHistory)
                 Spacer(minLength: 0)
                 Menu {
                     Button("所选加入粘贴队列") { Controller.shared.enqueueSelection() }
                     Button("粘贴队列下一条 · ⌘↵") { Controller.shared.pasteNext() }.disabled(store.pasteQueue.isEmpty)
-                    Button("新建文字 · ⌘N") { Controller.shared.createText() }
+                    Button("新建文字 · ⌘N") { Controller.shared.createText() }.disabled(!store.canModifyHistory)
                     Button("撤销 · ⌘Z") { store.undoItemChange() }.disabled(store.undoItems.isEmpty)
                     Button("设置…") { Controller.shared.openSettingsFromMenu() }
                     Button(store.recordingPauseControl.buttonTitle + (store.recordingPauseControl.action == .pause ? "… · ⌘T" : "")) {
@@ -1268,10 +1269,40 @@ struct ShelfView: View {
             if !store.pasteQueue.isEmpty { HStack { Text("粘贴队列剩余 \(store.pasteQueue.count) 条"); Button("下一条 · ⌘↵") { Controller.shared.pasteNext() }; Button("结束") { store.pasteQueue.removeAll() } }.font(.caption) }
             if !store.ocrProgress.isEmpty { Text(store.ocrProgress).font(.caption).foregroundStyle(.secondary) }
             if !store.captureNotice.isEmpty { Text(store.captureNotice).font(.system(size: 12)).foregroundStyle(.orange).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 24).padding(.bottom, 4) }
+            if store.initialLoading, store.shelfContentState != .loading {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.mini)
+                    Text(store.restoreTotal > 0 ? "正在读取更早的历史 \(store.restoredCount) / \(store.restoreTotal)" : "正在读取更早的历史…").font(.system(size: 12)).foregroundStyle(.secondary).monospacedDigit()
+                    Spacer()
+                }.padding(.horizontal, 24).padding(.bottom, 4)
+            }
+            if store.shelfContentState == .items, store.hasHistoryLoadFailure {
+                HStack(spacing: 10) {
+                    Text(store.recordingPauseControl.status).font(.system(size: 12)).foregroundStyle(.orange).lineLimit(1)
+                    Spacer()
+                    Button(store.storageRetryInFlight ? "正在重试…" : "重试读取") { store.retryRecordingStorage() }.buttonStyle(.link).font(.caption).disabled(store.storageRetryInFlight)
+                }.padding(.horizontal, 24).padding(.bottom, 4)
+            }
             Group {
-            if store.filtered.isEmpty {
+            switch store.shelfContentState {
+            case .loading:
+                VStack(spacing: 10) {
+                    ProgressView().controlSize(.regular)
+                    Text("正在读取历史…").foregroundStyle(.secondary)
+                    Text("开机或首次启动时可能需要一些时间，读完后会自动显示").font(.system(size: 12)).foregroundStyle(.tertiary)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .loadFailed(let detail):
+                VStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle").font(.system(size: 32)).foregroundStyle(.orange)
+                    Text(detail).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal, 24)
+                    HStack(spacing: 12) {
+                        Button(store.storageRetryInFlight ? "正在重试…" : "重试读取") { store.retryRecordingStorage() }.disabled(store.storageRetryInFlight)
+                        Button("打开设置…") { Controller.shared.openSettings() }
+                    }.controlSize(.small)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .empty:
                 VStack(spacing: 10) { Image(systemName: store.query.isEmpty ? "doc.on.clipboard" : "magnifyingglass").font(.system(size: 35)).foregroundStyle(.tertiary); Text(store.query.isEmpty ? "复制一些内容，它们会出现在这里" : "没有找到“\(store.query)”").foregroundStyle(.secondary); Text(store.query.isEmpty ? "\(store.shortcutLabel) 随时打开 · 所有数据保存在本机" : "搜索文字、链接和来源应用；图片文字将在后台识别后加入搜索").font(.system(size: 12)).foregroundStyle(.tertiary) }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
+            case .items:
                 GeometryReader { geometry in DockStrip(store: store, driver: driver, size: geometry.size) }
                     .onAppear { driver.snap(to: focusIndex); lastRevealed = store.selected }
                     .onChange(of: store.selected) { _, id in if let id { reveal(id) } }

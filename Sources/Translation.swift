@@ -205,7 +205,7 @@ extension Controller {
         cancelTranslation(); store.translationStatus = ""
         let config = translationConfig
         let workflowFixture = TestMode.translationWorkflow
-        guard (config.enabled || workflowFixture), (!preview || workflowFixture), let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { showShelf(); return }
+        guard !store.changingDataDirectory, (config.enabled || workflowFixture), (!preview || workflowFixture), let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { showShelf(); return }
         target = app; lastExternalApp = app
         guard !store.ignored.components(separatedBy: .newlines).map({ $0.trimmingCharacters(in: .whitespaces) }).contains(app.bundleIdentifier ?? "") else { showShelf(); store.showTranslationNotice("当前应用已排除，不执行翻译"); return }
         let selectionAuthorized = AXIsProcessTrusted()

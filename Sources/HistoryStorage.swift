@@ -64,7 +64,9 @@ enum HistoryStorage {
         try readSnapshot(from: url, contentRoot: contentRoot).archive
     }
     /// The archive and, for synchronized manifests, its sync index, from a single parse of the manifest.
-    static func readSnapshot(from url: URL, contentRoot: URL? = nil) throws -> (archive: Archive, sync: SyncIndex?) {
+    /// `onBatch` receives the verified clips in manifest order, a small first batch and then larger ones, as soon as each
+    /// batch is read; the full archive is still returned (or an error thrown) at the end.
+    static func readSnapshot(from url: URL, contentRoot: URL? = nil, onBatch: ((_ clips: [Clip], _ boards: [Board], _ total: Int) -> Void)? = nil) throws -> (archive: Archive, sync: SyncIndex?) {
         try DataDirectory.ready(url)
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
         let disk: DiskArchive
@@ -72,7 +74,9 @@ enum HistoryStorage {
             disk = try JSONDecoder().decode(DiskArchive.self, from: data)
         } catch DecodingError.keyNotFound(let key, let context) where key.stringValue == "version" && context.codingPath.isEmpty {
             // Older releases stored all clipboard bytes inline and had no version; keep that migration path.
-            return (try JSONDecoder().decode(Archive.self, from: data), nil)
+            let archive = try JSONDecoder().decode(Archive.self, from: data)
+            onBatch?(archive.clips, archive.boards, archive.clips.count)
+            return (archive, nil)
         }
         guard disk.version == 2 else { throw PasteImport.failure("历史数据版本不受支持") }
         let folder = (contentRoot ?? url.deletingLastPathComponent()).appendingPathComponent("blobs", isDirectory: true)
@@ -81,26 +85,69 @@ enum HistoryStorage {
         let resolvedFolder = folder.resolvingSymlinksInPath()
         let folderPath = folder.path
         let checkPlaceholders = DataDirectory.isCloud(folder)
-        let fileManager = FileManager.default
-        // Each attachment's download-state query leaves autoreleased file attributes; drop them per clip, not per read.
-        let clips = try disk.clips.map { item -> Clip in try autoreleasepool {
-            var clip = item.clip
-            clip.parts = try item.parts.map { try $0.map { part in
-                guard validID(part.blob) else { throw PasteImport.failure("历史内容路径无效") }
-                let path = URL(fileURLWithPath: folderPath + "/" + part.blob, isDirectory: false)
-                if checkPlaceholders { try DataDirectory.ready(path) }
-                guard case .regular(let size) = blobState(path, resolvedFolder: resolvedFolder), size == part.size,
-                      let content = try? Data(contentsOf: path, options: .mappedIfSafe), content.count == part.size else {
-                    // Missing placeholders must still report the iCloud download state, as before.
-                    if !checkPlaceholders { try DataDirectory.ready(path) }
-                    throw PasteImport.failure("历史内容文件缺失或损坏")
+        func verified(_ item: DiskClip) throws -> Clip {
+            // Each attachment's download-state query leaves autoreleased file attributes; drop them per clip, not per read.
+            try autoreleasepool {
+                var clip = item.clip
+                clip.parts = try item.parts.map { try $0.map { part in
+                    guard validID(part.blob) else { throw PasteImport.failure("历史内容路径无效") }
+                    let path = URL(fileURLWithPath: folderPath + "/" + part.blob, isDirectory: false)
+                    if checkPlaceholders { try DataDirectory.ready(path) }
+                    guard case .regular(let size) = blobState(path, resolvedFolder: resolvedFolder), size == part.size,
+                          let content = try? Data(contentsOf: path, options: .mappedIfSafe), content.count == part.size else {
+                        // Missing placeholders must still report the iCloud download state, as before.
+                        if !checkPlaceholders { try DataDirectory.ready(path) }
+                        throw PasteImport.failure("历史内容文件缺失或损坏")
+                    }
+                    return ClipPart(type: part.type, data: content, storageID: part.blob)
+                } }
+                return clip
+            }
+        }
+        // A cold start pays one metadata read per attachment. Local folders read each batch on several threads, which
+        // lets the disk serve the reads concurrently; iCloud folders stay serial because placeholder queries may
+        // start downloads.
+        let workers = checkPlaceholders ? 1 : max(1, min(8, ProcessInfo.processInfo.activeProcessorCount))
+        let total = disk.clips.count
+        var clips: [Clip] = []
+        clips.reserveCapacity(total)
+        var start = 0
+        while start < total {
+            let end = min(total, start + (start == 0 ? firstBatchSize : batchSize))
+            let count = end - start
+            var batch = [Clip?](repeating: nil, count: count)
+            var failures = [Error?](repeating: nil, count: count)
+            if workers == 1 || count < 2 {
+                for offset in 0..<count {
+                    do { batch[offset] = try verified(disk.clips[start + offset]) } catch { failures[offset] = error; break }
                 }
-                return ClipPart(type: part.type, data: content, storageID: part.blob)
-            } }
-            return clip
-        } }
+            } else {
+                batch.withUnsafeMutableBufferPointer { results in
+                    failures.withUnsafeMutableBufferPointer { errors in
+                        let results = results, errors = errors
+                        DispatchQueue.concurrentPerform(iterations: min(workers, count)) { worker in
+                            var offset = worker
+                            while offset < count {
+                                do { results[offset] = try verified(disk.clips[start + offset]) } catch { errors[offset] = error }
+                                offset += workers
+                            }
+                        }
+                    }
+                }
+            }
+            // Report the first failure in manifest order, so the message does not depend on thread timing.
+            if let failure = failures.lazy.compactMap({ $0 }).first { throw failure }
+            let ready = batch.map { $0! }
+            clips.append(contentsOf: ready)
+            onBatch?(ready, disk.boards, total)
+            start = end
+        }
+        if total == 0 { onBatch?([], disk.boards, 0) }
         return (Archive(clips: clips, boards: disk.boards), disk.sync)
     }
+    /// The first batch is small so the newest history appears at once; later batches amortize the main-thread install.
+    static let firstBatchSize = 50
+    static let batchSize = 500
     static func syncIndex(from url: URL) throws -> SyncIndex? {
         try JSONDecoder().decode(DiskArchive.self, from: Data(contentsOf: url)).sync
     }
