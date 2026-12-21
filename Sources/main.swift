@@ -1154,15 +1154,25 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPop
                         self.store.importProgress = ImportProgress(phase: "准备导入", completed: 0, total: result.clips.count)
                         self.store.message = "正在保存导入数据…"
                         self.store.persistenceQueue.async {
-                            let outcome = Result { try PasteImport.commit(result, snapshot: snapshot, root: root,
-                                                                         syncBaseline: syncBaseline, syncDevice: syncDevice,
-                                                                         progress: progress) }
+                            let outcome = Result { () throws -> (Archive, Int, SyncSnapshot?, String?, String?) in
+                                let (merged, added, synchronized) = try PasteImport.commit(result, snapshot: snapshot, root: root,
+                                                                                           syncBaseline: syncBaseline, syncDevice: syncDevice,
+                                                                                           progress: progress)
+                                guard synchronized != nil else { return (merged, added, nil, nil, nil) }
+                                let ownEntry = DataDirectory.ownStampEntry(root, device: syncDevice)
+                                let remote = (try? DataDirectory.stampEntries(root)).map { DataDirectory.remoteStamp($0, device: syncDevice) }
+                                return (merged, added, synchronized, ownEntry, remote)
+                            }
                             DispatchQueue.main.async {
                                 let current = self.store.storageCallbackGeneration == storageGeneration && self.store.root.standardizedFileURL == root.standardizedFileURL
                                 if current {
                                     switch outcome {
-                                    case .success(let (merged, added, synchronized)):
-                                        if let synchronized { self.store.syncBaseline = synchronized }
+                                    case .success(let (merged, added, synchronized, ownEntry, remote)):
+                                        if let synchronized {
+                                            self.store.syncBaseline = synchronized
+                                            self.store.syncStamp = remote
+                                            self.store.persistenceQueue.async { [weak store = self.store] in store?.ownManifestKnown = (root, ownEntry) }
+                                        }
                                         self.store.installImportedArchive(merged)
                                         let omitted = result.unreadable + result.oversized + result.capacity + max(0, result.clips.count - added)
                                         self.store.message = "已导入 \(added) 条；重复 \(result.duplicate) 条；其他跳过 \(omitted) 条。导入前的历史已备份。"
@@ -1279,11 +1289,12 @@ struct ShelfView: View {
                     Spacer()
                 }.padding(.horizontal, 24).padding(.bottom, 4)
             }
-            if store.shelfContentState == .items, store.hasHistoryLoadFailure {
+            if store.hasHistoryLoadFailure, !store.archive.clips.isEmpty {
                 HStack(spacing: 10) {
                     Text(store.recordingPauseControl.status).font(.system(size: 12)).foregroundStyle(.orange).lineLimit(1)
                     Spacer()
                     Button(store.storageRetryInFlight ? "正在重试…" : "重试读取") { store.retryRecordingStorage() }.buttonStyle(.link).font(.caption).disabled(store.storageRetryInFlight)
+                    Button("打开设置…") { Controller.shared.openSettings() }.buttonStyle(.link).font(.caption)
                 }.padding(.horizontal, 24).padding(.bottom, 4)
             }
             Group {
@@ -1304,7 +1315,20 @@ struct ShelfView: View {
                     }.controlSize(.small)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             case .empty:
-                VStack(spacing: 10) { Image(systemName: store.query.isEmpty ? "doc.on.clipboard" : "magnifyingglass").font(.system(size: 35)).foregroundStyle(.tertiary); Text(store.query.isEmpty ? "复制一些内容，它们会出现在这里" : "没有找到“\(store.query)”").foregroundStyle(.secondary); Text(store.query.isEmpty ? "\(store.shortcutLabel) 随时打开 · 所有数据保存在本机" : "搜索文字、链接和来源应用；图片文字将在后台识别后加入搜索").font(.system(size: 12)).foregroundStyle(.tertiary) }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                if store.initialLoading {
+                    VStack(spacing: 10) {
+                        Image(systemName: "magnifyingglass").font(.system(size: 35)).foregroundStyle(.tertiary)
+                        Text(store.query.isEmpty ? "已读到的历史中暂无匹配内容" : "已读到的历史中暂未找到“\(store.query)”").foregroundStyle(.secondary)
+                        Text("正在继续读取更早的历史，匹配的条目读到后会自动显示").font(.system(size: 12)).foregroundStyle(.tertiary)
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    let filteredEmpty = !store.query.isEmpty || store.filtersActive || store.board != nil
+                    VStack(spacing: 10) {
+                        Image(systemName: filteredEmpty ? "magnifyingglass" : "doc.on.clipboard").font(.system(size: 35)).foregroundStyle(.tertiary)
+                        Text(!store.query.isEmpty ? "没有找到“\(store.query)”" : (filteredEmpty ? "当前筛选条件下没有内容" : "复制一些内容，它们会出现在这里")).foregroundStyle(.secondary)
+                        Text(filteredEmpty ? "搜索文字、链接和来源应用；图片文字将在后台识别后加入搜索" : "\(store.shortcutLabel) 随时打开 · 所有数据保存在本机").font(.system(size: 12)).foregroundStyle(.tertiary)
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             case .items:
                 GeometryReader { geometry in DockStrip(store: store, driver: driver, size: geometry.size) }
                     .onAppear { driver.snap(to: focusIndex); lastRevealed = store.selected }

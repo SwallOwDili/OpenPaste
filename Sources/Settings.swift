@@ -319,7 +319,7 @@ struct SettingsPageView: View {
             group("数据保存目录") {
                 HStack { Label(directory.isCloud ? "iCloud Drive" : (store.root.standardizedFileURL.path == DataDirectory.defaultRoot.standardizedFileURL.path ? "本机默认目录" : "自定义目录"), systemImage: directory.isCloud ? "icloud" : "folder"); Spacer(); Button("打开目录") { Controller.shared.openExternal(store.root) } }
                 Text(store.root.path).font(.system(size: 11, design: .monospaced)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary)
-                HStack { Button("更改目录…") { store.chooseDataDirectory() }.buttonStyle(.borderedProminent); if store.root.standardizedFileURL.path != DataDirectory.defaultRoot.standardizedFileURL.path { Button("恢复默认目录") { store.changeDataDirectory(to: DataDirectory.defaultRoot) } } }
+                HStack { Button("更改目录…") { store.chooseDataDirectory() }.buttonStyle(.borderedProminent); if store.root.standardizedFileURL.path != DataDirectory.defaultRoot.standardizedFileURL.path { Button("恢复默认目录") { store.changeDataDirectory(to: DataDirectory.defaultRoot) } } }.disabled(store.initialLoading)
                 if !store.hasHistoryLoadFailure {
                     note("历史、收藏和图片附件一起迁移，目标已有历史会合并，原目录保留为备份。选择 iCloud Drive 中的专用文件夹后，由系统同步数据；其他 Mac 选择同一文件夹即可读取历史。")
                 } else {
@@ -328,14 +328,15 @@ struct SettingsPageView: View {
                 note("离线缓存、翻译 API Key、快捷键和权限配置留在本机。文件条目只保存引用，另一台 Mac 不一定能访问原文件。")
                 if !store.directoryStatus.isEmpty { Text(store.directoryStatus).font(.caption).foregroundStyle(store.directoryStatus.hasPrefix("切换失败") ? Color.orange : Color.secondary).fixedSize(horizontal: false, vertical: true) }
                 if store.changingDataDirectory { Text(store.directoryProgress.phase).font(.caption); ProgressView(value: store.directoryProgress.fraction); Text("\(store.directoryProgress.completed) / \(store.directoryProgress.total)").font(.caption).monospacedDigit() }
+                else if store.initialLoading { HStack(spacing: 8) { ProgressView().controlSize(.small); Text(store.restoreTotal > 0 ? "正在读取历史 \(store.restoredCount) / \(store.restoreTotal)" : "正在读取历史…").font(.caption).monospacedDigit() } }
             }
             group("从 Paste 迁移") {
                 note("保留时间、来源、收藏分组和原始格式。自动去重，导入前备份现有历史；按磁盘可用空间计算容量。")
-                HStack { Button("从 Paste 导入…") { Controller.shared.importPaste() }.buttonStyle(.borderedProminent); Button("选择数据文件…") { Controller.shared.importPaste(selectFile: true) } }
+                HStack { Button("从 Paste 导入…") { Controller.shared.importPaste() }.buttonStyle(.borderedProminent); Button("选择数据文件…") { Controller.shared.importPaste(selectFile: true) } }.disabled(!store.canModifyHistory)
             }
             if store.importingPaste { group("导入进度") { Text(store.importProgress.phase); if store.importProgress.total > 0 { ProgressView(value: store.importProgress.fraction); Text("\(store.importProgress.completed) / \(store.importProgress.total)").font(.caption).monospacedDigit() } else { ProgressView().controlSize(.small) } } }
             if store.message.hasPrefix("已导入") || store.message.hasPrefix("导入失败") { note(store.message) }
-            group("清理历史") { HStack { VStack(alignment: .leading, spacing: 4) { Text("清空历史记录"); note("收藏内容会保留，此操作无法撤销。") }; Spacer(); Button("清空历史…", role: .destructive) { Controller.shared.confirmClear() } } }
+            group("清理历史") { HStack { VStack(alignment: .leading, spacing: 4) { Text("清空历史记录"); note("收藏内容会保留，此操作无法撤销。") }; Spacer(); Button("清空历史…", role: .destructive) { Controller.shared.confirmClear() }.disabled(!store.canModifyHistory) } }
         }
     }
 }

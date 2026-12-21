@@ -243,13 +243,13 @@ enum DataDirectory {
 extension Store {
     var storageDescription: String { DataDirectory.isCloud(root) ? "由 iCloud Drive 同步" : "保存在所选目录" }
     func chooseDataDirectory() {
-        guard !changingDataDirectory, !importingPaste else { return }
+        guard !initialLoading, !changingDataDirectory, !importingPaste else { return }
         let picker = NSOpenPanel(); picker.title = "选择 OpenPaste 数据目录"; picker.prompt = "使用此目录"
         picker.canChooseDirectories = true; picker.canChooseFiles = false; picker.canCreateDirectories = true; picker.allowsMultipleSelection = false; picker.directoryURL = root
         if let parent = Controller.shared.settingsWindow { picker.beginSheetModal(for: parent) { response in if response == .OK, let url = picker.url { self.changeDataDirectory(to: url) } } }
     }
     func changeDataDirectory(to destination: URL, environment: AppEnvironment = .current) {
-        guard !ephemeral, !changingDataDirectory, !importingPaste else { return }
+        guard !ephemeral, !initialLoading, !changingDataDirectory, !importingPaste else { return }
         let validatedDestination: URL
         do {
             validatedDestination = try environment.validateDataRoot(destination).standardizedFileURL.resolvingSymlinksInPath()
@@ -298,7 +298,7 @@ extension Store {
                     self.syncBaseline = migrated
                     self.syncStamp = nil
                     self.syncBackoff.succeeded()
-                    if recoveringFromLoadFailure { self.installLoadedArchive(migrated.archive) }
+                    if recoveringFromLoadFailure { self.installLoadedArchive(migrated.archive, discardSession: true) }
                     else { self.installImportedArchive(migrated.archive) }
                     self.persistSelectedDataRoot()
                     self.initialDirectoryLoadFailed = false
@@ -316,7 +316,7 @@ extension Store {
         }
     }
     func pollDirectory(usesSync: @escaping (URL) -> Bool = DataDirectory.usesSync) {
-        guard !ephemeral, !changingDataDirectory, !importingPaste, !syncChecking, syncBackoff.allows() else { return }
+        guard !ephemeral, !initialLoading, !changingDataDirectory, !importingPaste, !syncChecking, syncBackoff.allows() else { return }
         syncChecking = true
         let folder = root, local = archive, baseline = syncBaseline, generation = directoryMutation
         let previousStamp = syncStamp, retry = directoryStatus.hasPrefix("等待同步")
@@ -344,17 +344,19 @@ extension Store {
             DispatchQueue.main.async {
                 defer { self.syncChecking = false }
                 if case .failure = result { self.syncBackoff.failed() } else { self.syncBackoff.succeeded() }
-                guard self.root == folder, !self.changingDataDirectory, self.directoryMutation == generation else { return }
+                guard self.root == folder, !self.initialLoading, !self.changingDataDirectory, self.directoryMutation == generation else { return }
                 switch result {
                 case .success(let update):
                     if let (snapshot, stamp, ownEntry) = update {
                         self.syncBaseline = snapshot; self.syncStamp = stamp
                         self.persistenceQueue.async { self.ownManifestKnown = (folder, ownEntry) }
                         if self.initialDirectoryLoadFailed {
-                            self.installLoadedArchive(snapshot.archive)
+                            let recordedDuringLoad = self.installLoadedArchive(snapshot.archive)
                             self.initialDirectoryLoadFailed = false; self.setRecordingLoadFailure(nil)
                             self.message = self.storageDescription
                             self.resumeDeferredInitialStart()
+                            if recordedDuringLoad { self.save() }
+                            self.alignSelectionAfterLoad()
                         } else {
                             self.archive = snapshot.archive; self.discardMissingQueueItems()
                         }
@@ -595,6 +597,33 @@ func runDataDirectoryTests() {
             store.pollDirectory(usesSync: { _ in probed += 1; return true }); settle()
             check(probed == 0 && !store.syncChecking, "退避期间自动轮询不再读取")
             store.syncBackoff.succeeded()
+            // Save failure on a synchronized folder also enters the 5-minute backoff and blocks immediate poll re-reads;
+            // manual retry ignores the backoff and resets it once the save succeeds.
+            store.syncStamp = nil
+            let failingSaveClip = clip("同步保存失败待重试")
+            store.ingest(failingSaveClip); settle()
+            check(store.recordingSafetyPaused && store.syncBackoff.delay == 5, "同步目录保存失败后同样进入 5 秒起退避")
+            var probedAfterSaveFailure = 0
+            store.pollDirectory(usesSync: { _ in probedAfterSaveFailure += 1; return true }); settle()
+            check(probedAfterSaveFailure == 0, "同步目录保存失败后的退避期内不触发轮询重读")
+            try remoteBlobData.write(to: remoteBlob)
+            store.retryRecordingStorage(); settle { !store.recordingSafetyPaused }
+            let retriedSaveWritten = try ownIndex()?.clips[failingSaveClip.id.uuidString] != nil
+            check(!store.recordingSafetyPaused && store.syncBackoff.delay == 0 && retriedSaveWritten,
+                  "手动重试保存立即执行并在成功后复位退避")
+            // Paste import into a synchronized folder updates ownManifestKnown & syncStamp so the trailing save stays on the fast path.
+            var pasteImported = PasteImportResult()
+            let importedClip = clip("同步目录导入条目")
+            pasteImported.clips = [importedClip]
+            pasteImported.storageBytes = importedClip.byteCount
+            check(try store.applyPasteImport(pasteImported) == 1, "同步目录可执行 Paste 导入")
+            settle()
+            try fm.removeItem(at: remoteBlob)
+            let postImportFastClip = clip("导入后免重读保存")
+            store.ingest(postImportFastClip); settle()
+            let postImportFastWritten = try ownIndex()?.clips[postImportFastClip.id.uuidString] != nil
+            check(!store.recordingSafetyPaused && postImportFastWritten,
+                  "同步目录导入后保存走快路径，不重复全量重读")
             try remoteBlobData.write(to: remoteBlob)
             // Another device writes: the next poll merges it.
             let remoteNew = clip("另一台设备新增")
@@ -612,7 +641,7 @@ func runDataDirectoryTests() {
                   store.archive.clips.contains { $0.id == cloneClip.id },
                   "本机档案被外部改写时保存先合并，不覆盖丢失")
             let restarted = Store(root: fast, deviceID: "A")
-            check(Set(restarted.archive.clips.map(\.id)) == Set([remoteClip.id, first.id, second.id, remoteNew.id, cloneClip.id, third.id]), "重启后历史完整")
+            check(Set(restarted.archive.clips.map(\.id)) == Set([remoteClip.id, first.id, second.id, failingSaveClip.id, importedClip.id, postImportFastClip.id, remoteNew.id, cloneClip.id, third.id]), "重启后历史完整")
         }
 
         let benchmark = Archive(clips: (0..<7500).map { clip("性能测试 \($0)") })

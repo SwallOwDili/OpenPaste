@@ -294,9 +294,16 @@ extension Store {
     @discardableResult func applyPasteImport(_ result: PasteImportResult) throws -> Int {
         guard canModifyHistory else { throw PasteImport.failure(historyModificationNotice) }
         flush()
+        let device = deviceIDForPersistence()
         let (merged, added, synchronized) = try PasteImport.commit(result, snapshot: archive, root: root,
-                                                                    syncBaseline: syncBaseline, syncDevice: deviceIDForPersistence())
-        if let synchronized { syncBaseline = synchronized }
+                                                                    syncBaseline: syncBaseline, syncDevice: device)
+        if let synchronized {
+            let folder = root
+            let ownEntry = DataDirectory.ownStampEntry(folder, device: device)
+            syncBaseline = synchronized
+            syncStamp = (try? DataDirectory.stampEntries(folder)).map { DataDirectory.remoteStamp($0, device: device) }
+            persistenceQueue.sync { self.ownManifestKnown = (folder, ownEntry) }
+        }
         installImportedArchive(merged)
         return added
     }

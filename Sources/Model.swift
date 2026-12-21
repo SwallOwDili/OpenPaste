@@ -139,7 +139,7 @@ final class Store: ObservableObject {
     var canRecordHistory: Bool { canModifyHistory || (initialLoading && !hasHistoryLoadFailure && !importingPaste) }
     /// Only migrating or switching the data directory in Settings should redirect shelf presentation there;
     /// startup history loading shows its status in the shelf instead.
-    var redirectsShelfToSettings: Bool { changingDataDirectory && !initialLoading }
+    var redirectsShelfToSettings: Bool { changingDataDirectory }
     var shelfContentState: ShelfContentState {
         if initialLoading && archive.clips.isEmpty { return .loading }
         if !filtered.isEmpty { return .items }
@@ -314,7 +314,6 @@ final class Store: ObservableObject {
                 _ = try AppEnvironment.current.validateDataRoot(self.root)
                 if asynchronousInitialLoad {
                     initialLoading = true
-                    changingDataDirectory = true
                     directoryStatus = "正在读取历史…"
                     directoryProgress = ImportProgress(phase: "正在读取历史", completed: 0, total: 0)
                     // Recording continues while history loads: new clips go to the head of the shelf queue in memory.
@@ -412,7 +411,6 @@ final class Store: ObservableObject {
                     self.syncTimer?.invalidate(); self.syncTimer = nil
                 }
                 self.initialLoading = false
-                self.changingDataDirectory = false
                 self.directoryProgress = ImportProgress(phase: "", completed: 0, total: 0)
                 self.recordLoadDiagnostic("history.restore-done", [
                     "outcome": loaded ? "loaded" : "failed", "clips": String(self.archive.clips.count),
@@ -747,6 +745,7 @@ final class Store: ObservableObject {
                 DispatchQueue.main.async {
                     guard let self, gate.isCurrent(generation), self.root == folder, self.directoryMutation == mutation, !self.changingDataDirectory else { return }
                     if cloud {
+                        self.syncBackoff.succeeded()
                         if let savedBaseline {
                             self.syncBaseline = savedBaseline; self.archive = savedBaseline.archive
                             self.syncStamp = confirmedRemote
@@ -766,7 +765,10 @@ final class Store: ObservableObject {
                 DispatchQueue.main.async {
                     guard let self, gate.isCurrent(generation), self.root == folder, self.directoryMutation == mutation, !self.changingDataDirectory else { return }
                     self.storageRetryInFlight = false
-                    if cloud { self.directoryStatus = "等待同步：\(detail)" }
+                    if cloud {
+                        self.syncBackoff.failed()
+                        self.directoryStatus = "等待同步：\(detail)"
+                    }
                     self.setRecordingSaveFailure(detail)
                 }
             }
@@ -847,18 +849,24 @@ final class Store: ObservableObject {
     }
     private func scheduleStorageRetry() {
         guard !ephemeral, storageRetryTimer == nil, pauseReasons.saveFailure != nil else { return }
-        let delay = storageRetryDelay
-        storageRetryDelay = min(storageRetryDelay * 2, 30)
+        let delay: TimeInterval
+        if DataDirectory.usesSync(root) {
+            delay = max(syncBackoff.delay, SyncRetryBackoff.first)
+        } else {
+            delay = storageRetryDelay
+            storageRetryDelay = min(storageRetryDelay * 2, 30)
+        }
         storageRetryTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             guard let self else { return }
             self.storageRetryTimer = nil
             self.retryRecordingStorage()
-            // A retry skipped by its guards (for example during a directory change) must not end the schedule.
-            self.scheduleStorageRetry()
+            // Only re-arm immediately when retryRecordingStorage() was skipped by its guards;
+            // an in-flight async save re-arms in setRecordingSaveFailure if it fails again.
+            if !self.storageRetryInFlight { self.scheduleStorageRetry() }
         }
     }
     func retryRecordingStorage() {
-        guard !ephemeral, !storageRetryInFlight, !changingDataDirectory, !importingPaste else { return }
+        guard !ephemeral, !initialLoading, !storageRetryInFlight, !changingDataDirectory, !importingPaste else { return }
         if pauseReasons.loadFailure != nil {
             storageRetryInFlight = true
             let folder = root, mutation = directoryMutation
@@ -893,24 +901,28 @@ final class Store: ObservableObject {
         }
     }
     /// Installs a loaded archive. Clips recorded while the initial load ran stay at the head (see `queueMerging`).
-    /// Returns whether there were such clips, which the caller saves once saving is allowed again.
-    @discardableResult func installLoadedArchive(_ loaded: Archive, keepSession: Bool = false) -> Bool {
+    /// Returns whether there were surviving recorded clips, which the caller saves once saving is allowed again.
+    @discardableResult func installLoadedArchive(_ loaded: Archive, keepSession: Bool = false, discardSession: Bool = false) -> Bool {
         applyingImport = true
         defer { applyingImport = false }
         undoItems.removeAll()
-        let recorded = !loadSessionIDs.isEmpty
-        if !recorded { currentClipID = nil }
+        if discardSession {
+            loadSessionIDs = []; loadSessionPreserved = []; restoredSoFar = []
+            restoredCount = 0; restoreTotal = 0
+        }
         deletedCurrentChange = nil
         deletedCurrentID = nil
         storageLimitMB = max(storageLimitMB, (loaded.clips.reduce(0) { $0 + $1.byteCount } + 1048575) / 1048576)
         if limit != 0 { limit = max(limit, loaded.clips.filter { $0.boards.isEmpty }.count) }
-        if recorded {
+        if !loadSessionIDs.isEmpty {
             restoredSoFar = loaded.clips
             // A cached fallback after a failed load stays unpruned: the full history is still unknown.
             applyQueue(loaded.clips, boards: loaded.boards, prune: !keepSession)
         } else {
             archive = prunedArchive(loaded)
         }
+        let recorded = !loadSessionIDs.isEmpty && archive.clips.contains { loadSessionIDs.contains($0.id) }
+        if let id = currentClipID, !archive.clips.contains(where: { $0.id == id }) { currentClipID = nil }
         discardMissingQueueItems()
         if !keepSession {
             loadSessionIDs = []; loadSessionPreserved = []; restoredSoFar = []
