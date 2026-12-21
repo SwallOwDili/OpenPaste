@@ -209,6 +209,7 @@ func runStorageRecoveryTests() {
         }
         try verifyBusyHistoryBoundary("directory migration") { $0.changingDataDirectory = $1 }
         try verifyBusyHistoryBoundary("Paste import") { $0.importingPaste = $1 }
+        try verifyBusyHistoryBoundary("initial loading") { $0.initialLoading = $1 }
 
         let importBoundaryRoot = sandbox.appendingPathComponent("import-transaction-boundary")
         let beforeImport = clip("history before queued import")
@@ -321,9 +322,9 @@ func runStorageRecoveryTests() {
             return DataDirectory.baseline(Archive(clips: [asynchronouslyLoaded]))
         })
         asynchronousStarted.wait()
-        check(asynchronousStore.initialLoading && asynchronousStore.changingDataDirectory && !asynchronousStore.paused && !asynchronousStore.canModifyHistory &&
+        check(asynchronousStore.initialLoading && !asynchronousStore.changingDataDirectory && !asynchronousStore.paused && !asynchronousStore.canModifyHistory &&
               asynchronousStore.canRecordHistory && asynchronousStore.recordingPauseControl.action == .pause,
-              "asynchronous startup keeps recording while history mutation stays gated")
+              "asynchronous startup keeps recording and keeps directory-migration state false while history mutation stays gated")
         check(!asynchronousStore.redirectsShelfToSettings && asynchronousStore.shelfContentState == .loading,
               "initial loading shows the shelf loading state instead of redirecting to Settings")
         let recordedDuringLoad = asynchronousStore.ingest(clip("copied while history loads"))
@@ -412,6 +413,71 @@ func runStorageRecoveryTests() {
             let queueManifest = queueRoot.appendingPathComponent("history.json")
             check(wait { fm.fileExists(atPath: queueManifest.path) } && (try? HistoryStorage.read(from: queueManifest))?.clips.map(\.id) == finalIDs,
                   "the merged queue is written once after the whole history is in")
+        }
+        do {
+            // Unbatched/synchronized startup where ONLY the forced startup capture (preserveExisting) ran for an item
+            // already in history: completion must not trigger a redundant save and must remap currentClipID to the restored clip.
+            let unbatchedRoot = sandbox.appendingPathComponent("unbatched-existing-startup-clipboard")
+            var existingStartup = clip("already saved before restart"); existingStartup.created = Date().addingTimeInterval(-120)
+            let unbatchedStarted = DispatchSemaphore(value: 0), releaseUnbatched = DispatchSemaphore(value: 0)
+            let unbatchedBoard = NSPasteboard.withUniqueName()
+            defer { unbatchedBoard.releaseGlobally() }
+            unbatchedBoard.clearContents()
+            unbatchedBoard.setString("already saved before restart", forType: .string)
+            let unbatchedStore = Store(root: unbatchedRoot, loadHistoryAsynchronously: true, initialHistoryLoader: { _ in
+                unbatchedStarted.signal()
+                releaseUnbatched.wait()
+                return DataDirectory.baseline(Archive(clips: [existingStartup]))
+            })
+            unbatchedStarted.wait()
+            unbatchedStore.capturePasteboard = { unbatchedBoard }
+            unbatchedStore.start()
+            unbatchedStore.timer?.invalidate(); unbatchedStore.timer = nil
+            unbatchedStore.syncTimer?.invalidate(); unbatchedStore.syncTimer = nil
+            check(unbatchedStore.currentClipID != nil && unbatchedStore.currentClipID != existingStartup.id,
+                  "startup forced capture creates a temporary head item while history loads")
+            releaseUnbatched.signal()
+            check(wait { !unbatchedStore.initialLoading }, "unbatched startup load completes")
+            unbatchedStore.flush()
+            check(unbatchedStore.archive.clips.map(\.id) == [existingStartup.id] && unbatchedStore.currentClipID == existingStartup.id,
+                  "unbatched load remaps currentClipID to the restored item without duplicating it")
+            check(!fm.fileExists(atPath: unbatchedRoot.appendingPathComponent("history.json").path),
+                  "a forced startup capture that yielded to existing history does not trigger a redundant save")
+
+            // Batched startup where the forced startup capture matches an item in Batch 1: final installLoadedArchive
+            // must preserve the remapped currentClipID so deleting the current item does not resurrect on reopening the shelf.
+            let batch1Root = sandbox.appendingPathComponent("batch1-existing-startup-clipboard")
+            var batch1Current = clip("clipboard item in first batch"); batch1Current.created = Date().addingTimeInterval(-20)
+            var batch2Older = clip("older item in second batch"); batch2Older.created = Date().addingTimeInterval(-200)
+            let batch1Delivered = DispatchSemaphore(value: 0), releaseBatch2 = DispatchSemaphore(value: 0)
+            let batch1Board = NSPasteboard.withUniqueName()
+            defer { batch1Board.releaseGlobally() }
+            batch1Board.clearContents()
+            batch1Board.setString("clipboard item in first batch", forType: .string)
+            let batch1Store = Store(root: batch1Root, loadHistoryAsynchronously: true, initialHistoryBatchLoader: { _, onBatch in
+                onBatch([batch1Current], [], 2)
+                batch1Delivered.signal()
+                releaseBatch2.wait()
+                onBatch([batch2Older], [], 2)
+                return DataDirectory.baseline(Archive(clips: [batch1Current, batch2Older]))
+            })
+            batch1Store.capturePasteboard = { batch1Board }
+            batch1Store.start()
+            batch1Store.timer?.invalidate(); batch1Store.timer = nil
+            batch1Store.syncTimer?.invalidate(); batch1Store.syncTimer = nil
+            batch1Delivered.wait()
+            check(wait { batch1Store.currentClipID == batch1Current.id }, "first batch remaps currentClipID to the restored item")
+            releaseBatch2.signal()
+            check(wait { !batch1Store.initialLoading }, "two-batch startup load completes")
+            batch1Store.flush()
+            check(batch1Store.currentClipID == batch1Current.id,
+                  "completing initial load keeps the currentClipID remapped by an earlier batch")
+            check(!fm.fileExists(atPath: batch1Root.appendingPathComponent("history.json").path),
+                  "two-batch startup with no new copies does not rewrite history.json")
+            batch1Store.delete(batch1Current.id)
+            batch1Store.capture(force: true, pasteboard: batch1Board)
+            check(!batch1Store.archive.clips.contains { $0.id == batch1Current.id || $0.text == "clipboard item in first batch" },
+                  "deleting the current clipboard item after batched startup load prevents resurrection on forced shelf capture")
         }
         do {
             // Real on-disk reads: batches arrive in manifest order (small first, then larger), parallel reads return
@@ -506,11 +572,18 @@ func runStorageRecoveryTests() {
         let switchRecoveryManifest = switchRecoverySource.appendingPathComponent("history.json")
         try HistoryStorage.write(Archive(clips: [switchRecoveryProtected]), to: switchRecoveryManifest)
         let switchRecoverySourceHash = HistoryStorage.digest(try Data(contentsOf: switchRecoveryManifest))
+        let switchRecoveryStarted = DispatchSemaphore(value: 0), releaseSwitchRecoveryFailure = DispatchSemaphore(value: 0)
         let switchRecoveryStore = Store(root: switchRecoverySource, loadHistoryAsynchronously: true, initialHistoryLoader: { _ in
+            switchRecoveryStarted.signal()
+            releaseSwitchRecoveryFailure.wait()
             throw PasteImport.failure("injected source read failure")
         })
+        switchRecoveryStarted.wait()
+        check(switchRecoveryStore.ingest(clip("temporary copy during failing load")) != nil,
+              "copy during failing initial load enters the temporary head session")
         switchRecoveryStore.capturePasteboard = { emptyCapturePasteboard }
         switchRecoveryStore.start()
+        releaseSwitchRecoveryFailure.signal()
         check(wait { !switchRecoveryStore.initialLoading && switchRecoveryStore.hasHistoryLoadFailure },
               "directory recovery fixture reaches protected failed-load state")
         let readableRecoveryRoot = sandbox.appendingPathComponent("readable-recovery-target")

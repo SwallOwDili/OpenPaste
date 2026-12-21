@@ -36,7 +36,7 @@ enum ClipboardWrite {
             guard pasteboard.changeCount == changeCount else { return nil }
             return requireComplete && !complete ? nil : Snapshot(items: [], changeCount: changeCount, isComplete: complete)
         }
-        if sources.contains(where: { $0.types.contains(remoteClipboardType) }) {
+        if isRemoteClipboard(pasteboard) {
             guard pasteboard.changeCount == changeCount else { return nil }
             return requireComplete ? nil : Snapshot(items: [], changeCount: changeCount, isComplete: false)
         }

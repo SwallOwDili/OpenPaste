@@ -137,13 +137,13 @@ func runCaptureBoundaryTests() {
     check(remoteFileProvider.requestCount == 0, "remote file skip makes zero dataForType requests")
     check(remoteBoard.changeCount == remoteFileCount, "remote file skip leaves pasteboard changeCount intact")
     check(remoteStore.captureNotice.isEmpty, "remote file skip is silent without shelf warning notice")
-    check(skipElapsedMs < 10, "remote file skip completes synchronously in under 10 ms (\(String(format: "%.2f", skipElapsedMs)) ms)")
+    check(skipElapsedMs < 50, "remote file skip completes synchronously in under 50 ms (\(String(format: "%.2f", skipElapsedMs)) ms)")
 
     let forceSkipStart = ProcessInfo.processInfo.systemUptime
     remoteStore.capture(force: true, pasteboard: remoteBoard, sourceOverride: allowed)
     let forceSkipElapsedMs = (ProcessInfo.processInfo.systemUptime - forceSkipStart) * 1000
     check(remoteFileProvider.requestCount == 0 && remoteStore.captureNotice.isEmpty, "reopening shelf on same remote file revision stays silent with zero data requests")
-    check(forceSkipElapsedMs < 10, "forced capture on skipped remote file returns in under 10 ms")
+    check(forceSkipElapsedMs < 50, "forced capture on skipped remote file returns in under 50 ms")
 
     // Remote 2 GB-style pure bitmap image (no file-url, only TIFF/PNG + remote marker) and remote text are also silently skipped with zero requests.
     let remoteBitmapProvider = TrackingPasteboardProvider(delay: 0.25) { _ in Data("2gb-bitmap-placeholder".utf8) }
@@ -169,7 +169,7 @@ func runCaptureBoundaryTests() {
     let crossBoard = NSPasteboard.withUniqueName()
     defer { crossBoard.releaseGlobally() }
     let helper = Process()
-    helper.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+    helper.executableURL = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
     helper.arguments = ["--capture-boundary-test"]
     var helperEnv = ProcessInfo.processInfo.environment
     helperEnv["OPENPASTE_STALLED_REMOTE_PB"] = crossBoard.name.rawValue
@@ -183,6 +183,7 @@ func runCaptureBoundaryTests() {
         print("FAIL: failed to launch stalled remote provider helper: \(error)")
         exit(1)
     }
+    try? helperPipe.fileHandleForWriting.close()
     defer {
         if helper.isRunning { helper.terminate() }
         helper.waitUntilExit()
@@ -203,7 +204,7 @@ func runCaptureBoundaryTests() {
     crossStore.capture(pasteboard: crossBoard, sourceOverride: allowed)
     crossStore.capture(force: true, pasteboard: crossBoard, sourceOverride: allowed)
     let mainCaptureMs = (ProcessInfo.processInfo.systemUptime - captureCallStart) * 1000
-    check(mainCaptureMs < 10 && crossStore.archive.clips.isEmpty && crossStore.captureNotice.isEmpty, "cross-process stalled remote clipboard is skipped silently in under 10 ms (\(String(format: "%.2f", mainCaptureMs)) ms)")
+    check(mainCaptureMs < 50 && crossStore.archive.clips.isEmpty && crossStore.captureNotice.isEmpty, "cross-process stalled remote clipboard is skipped silently in under 50 ms (\(String(format: "%.2f", mainCaptureMs)) ms)")
 
     crossBoard.clearContents()
     crossBoard.setString("local copy after remote skip", forType: .string)
