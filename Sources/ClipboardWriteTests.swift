@@ -223,6 +223,53 @@ func runClipboardWriteTests() {
     check(ClipboardWrite.restore(emptySnapshot, to: pasteboard, expectedChangeCount: pasteboard.changeCount) == .written, "an originally empty clipboard can be restored")
     check(pasteboard.types?.isEmpty != false, "empty restoration removes the temporary selection")
 
+    // WeChat's input box publishes types whose names are not valid uniform type identifiers
+    // (`com.trolltech.anymime.WeChat_RichEdit_Format`). NSPasteboardItem cannot read them, which used to make
+    // every snapshot fail and cancel selection translation while such a copy was on the clipboard.
+    let wechatRich = "com.trolltech.anymime.WeChat_RichEdit_Format"
+    let qqRich = "com.trolltech.anymime.QQ_Unicode_RichEdit_Format"
+    let wechatText = Data("微信输入框 text".utf8)
+    let wechatFixture: [[ClipboardWrite.LegacyFlavor]] = [[
+        ("com.apple.traditional-mac-plain-text", wechatText),
+        ("public.utf16-plain-text", "微信输入框 text".data(using: .utf16LittleEndian)!),
+        ("public.utf8-plain-text", wechatText),
+        ("public.text", wechatText),
+        ("com.trolltech.anymime.text--plain", wechatText),
+        (wechatRich, Data([1, 2, 3, 4, 5])),
+        (qqRich, Data([6, 7, 8])),
+        ("com.trolltech.anymime.x-application-mimetype-xwechat", Data("xwechat".utf8)),
+    ], [("public.utf8-plain-text", Data("second item".utf8)), (qqRich, Data([9]))]]
+    var fixtureCount = 0
+    check(ClipboardWrite.writeLegacy(wechatFixture, to: pasteboard, clearedChangeCount: &fixtureCount), "fixture writes representations with invalid type identifiers")
+    let invalidTypes = [NSPasteboard.PasteboardType(wechatRich), NSPasteboard.PasteboardType(qqRich)]
+    check(invalidTypes.allSatisfy(ClipboardWrite.isInvalidTypeIdentifier) && !ClipboardWrite.isInvalidTypeIdentifier(NSPasteboard.PasteboardType("com.trolltech.anymime.text--plain")) && !ClipboardWrite.isInvalidTypeIdentifier(.string), "only identifiers outside the uniform type identifier alphabet count as invalid")
+    let wechatItems = pasteboard.pasteboardItems ?? []
+    check(wechatItems.count == 2 && wechatItems[0].types.contains(invalidTypes[0]) && wechatItems[0].data(forType: invalidTypes[0]) == nil, "fixture declares an invalid type that NSPasteboardItem cannot read")
+    guard let wechatSnapshot = ClipboardWrite.snapshot(pasteboard) else { print("FAIL: complete snapshot accepts invalid type identifiers"); exit(1) }
+    check(true, "complete snapshot accepts invalid type identifiers")
+    pasteboard.clearContents()
+    pasteboard.setString("temporary selection", forType: textType)
+    check(ClipboardWrite.restore(wechatSnapshot, to: pasteboard, expectedChangeCount: pasteboard.changeCount) == .written, "snapshot with invalid type identifiers restores")
+    let restoredWeChat = pasteboard.pasteboardItems ?? []
+    check(restoredWeChat.count == 2 && restoredWeChat[0].types.map(\.rawValue) == wechatFixture[0].map(\.type) && restoredWeChat[1].types.map(\.rawValue) == wechatFixture[1].map(\.type), "restoration keeps item count, types and their order")
+    check(wechatFixture.enumerated().allSatisfy { index, flavors in
+        flavors.allSatisfy { ClipboardWrite.legacyData(pasteboard, itemIndex: index, itemCount: 2, type: $0.type) == $0.data }
+    }, "restoration preserves every representation byte for byte, including invalid type identifiers")
+    // NSPasteboard joins the strings of several items with a newline, so read each item on its own.
+    check((pasteboard.pasteboardItems ?? []).map { $0.string(forType: textType) } == ["微信输入框 text", "second item"], "restored text stays readable through NSPasteboard")
+    pasteboard.clearContents()
+    pasteboard.setString("temporary selection", forType: textType)
+    let staleLegacyCount = pasteboard.changeCount
+    pasteboard.clearContents()
+    pasteboard.setString("newer external copy", forType: textType)
+    check(ClipboardWrite.restore(wechatSnapshot, to: pasteboard, expectedChangeCount: staleLegacyCount) == .superseded && pasteboard.string(forType: textType) == "newer external copy", "stale restoration with invalid type identifiers does not overwrite newer content")
+    // An unreadable representation with a valid identifier still makes a complete snapshot fail.
+    let stillUnreadable = item([(textType.rawValue, Data("readable".utf8))])
+    stillUnreadable.setDataProvider(missingProvider, forTypes: [unreadableType])
+    pasteboard.clearContents()
+    pasteboard.writeObjects([stillUnreadable])
+    check(ClipboardWrite.snapshot(pasteboard) == nil, "unreadable representation with a valid identifier is still rejected")
+
     // Issue #38: Universal Clipboard items must never be pulled by ClipboardWrite.snapshot.
     let remoteSnapshotProvider = SlowPasteboardDataProvider(delay: 0.300)
     let remoteSnapshotItem = NSPasteboardItem()

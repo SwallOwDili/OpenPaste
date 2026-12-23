@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 
 enum ClipboardWrite {
     static let remoteClipboardType = NSPasteboard.PasteboardType("com.apple.is-remote-clipboard")
@@ -17,6 +18,51 @@ enum ClipboardWrite {
         fileprivate let items: [NSPasteboardItem]
         let changeCount: Int
         fileprivate let isComplete: Bool
+        /// Every representation of every item, in order, when at least one of them could only be read through
+        /// the legacy pasteboard interface. Such a snapshot must be written back through the same interface.
+        fileprivate var legacyItems: [[LegacyFlavor]]? = nil
+    }
+    typealias LegacyFlavor = (type: String, data: Data)
+
+    /// Some applications (WeChat's Qt input box: `com.trolltech.anymime.WeChat_RichEdit_Format`) publish types whose
+    /// names are not valid uniform type identifiers. `NSPasteboardItem` refuses to read or write those, so a
+    /// snapshot through it alone can never be complete. The legacy pasteboard interface handles them verbatim.
+    static func isInvalidTypeIdentifier(_ type: NSPasteboard.PasteboardType) -> Bool {
+        type.rawValue.unicodeScalars.contains { scalar in
+            scalar.isASCII && !(CharacterSet.alphanumerics.contains(scalar) || scalar == "-" || scalar == ".")
+        }
+    }
+    private static func legacyPasteboard(_ pasteboard: NSPasteboard) -> Pasteboard? {
+        var board: Pasteboard?
+        let name = pasteboard.name == .general ? kPasteboardClipboard as CFString : pasteboard.name.rawValue as CFString
+        guard PasteboardCreate(name, &board) == noErr, let board else { return nil }
+        PasteboardSynchronize(board)
+        return board
+    }
+    static func legacyData(_ pasteboard: NSPasteboard, itemIndex: Int, itemCount: Int, type: String) -> Data? {
+        guard let board = legacyPasteboard(pasteboard) else { return nil }
+        var count = 0
+        guard PasteboardGetItemCount(board, &count) == noErr, count == itemCount else { return nil }
+        var identifier: PasteboardItemID?
+        guard PasteboardGetItemIdentifier(board, itemIndex + 1, &identifier) == noErr, let identifier else { return nil }
+        var data: CFData?
+        guard PasteboardCopyItemFlavorData(board, identifier, type as CFString, &data) == noErr, let data else { return nil }
+        return data as Data
+    }
+    /// Takes ownership and writes every representation. `clearedChangeCount` is the change count right after
+    /// taking ownership, so a caller can tell a failed write from a concurrent external copy.
+    @discardableResult
+    static func writeLegacy(_ items: [[LegacyFlavor]], to pasteboard: NSPasteboard, clearedChangeCount: inout Int) -> Bool {
+        guard let board = legacyPasteboard(pasteboard), PasteboardClear(board) == noErr else { return false }
+        PasteboardSynchronize(board)
+        clearedChangeCount = pasteboard.changeCount
+        for (index, flavors) in items.enumerated() {
+            guard let identifier = UnsafeMutableRawPointer(bitPattern: index + 1) else { return false }
+            for flavor in flavors {
+                guard PasteboardPutItemFlavor(board, identifier, flavor.type as CFString, flavor.data as CFData, PasteboardFlavorFlags(rawValue: 0)) == noErr else { return false }
+            }
+        }
+        return true
     }
     enum Outcome: Equatable {
         case written
@@ -41,25 +87,35 @@ enum ClipboardWrite {
             return requireComplete ? nil : Snapshot(items: [], changeCount: changeCount, isComplete: false)
         }
         var items: [NSPasteboardItem] = []
+        var legacyItems: [[LegacyFlavor]] = []
+        var usedLegacy = false
         var complete = true
-        for source in sources {
+        for (index, source) in sources.enumerated() {
             guard !source.types.isEmpty else {
                 complete = false
                 if requireComplete { return nil }
                 continue
             }
             let item = NSPasteboardItem()
+            var flavors: [LegacyFlavor] = []
             for type in source.types {
-                guard let data = source.data(forType: type), item.setData(data, forType: type) else {
+                if let data = source.data(forType: type), item.setData(data, forType: type) {
+                    flavors.append((type.rawValue, data))
+                } else if isInvalidTypeIdentifier(type), let data = legacyData(pasteboard, itemIndex: index, itemCount: sources.count, type: type.rawValue) {
+                    flavors.append((type.rawValue, data))
+                    usedLegacy = true
+                } else {
                     complete = false
                     if requireComplete { return nil }
-                    continue
                 }
             }
-            if item.types.isEmpty { complete = false } else { items.append(item) }
+            if item.types.isEmpty {
+                complete = false
+                if requireComplete { return nil }
+            } else { items.append(item); legacyItems.append(flavors) }
         }
         guard pasteboard.changeCount == changeCount else { return nil }
-        return Snapshot(items: items, changeCount: changeCount, isComplete: complete)
+        return Snapshot(items: items, changeCount: changeCount, isComplete: complete, legacyItems: usedLegacy ? legacyItems : nil)
     }
 
     static func attempt(
@@ -100,9 +156,20 @@ enum ClipboardWrite {
         _ snapshot: Snapshot,
         to pasteboard: NSPasteboard,
         expectedChangeCount: Int,
-        using writer: Writer = { pasteboard, items in pasteboard.writeObjects(items) }
+        using writer: Writer? = nil
     ) -> Outcome {
         guard pasteboard.changeCount == expectedChangeCount else { return .superseded }
+        if let legacyItems = snapshot.legacyItems, writer == nil {
+            guard let previous = self.snapshot(pasteboard, requireComplete: false) else { return .superseded }
+            guard pasteboard.changeCount == expectedChangeCount else { return .superseded }
+            var clearedChangeCount = expectedChangeCount
+            if writeLegacy(legacyItems, to: pasteboard, clearedChangeCount: &clearedChangeCount) { return .written }
+            // Same rule as `attempt`: a count other than our own clear's means another owner wrote meanwhile.
+            guard pasteboard.changeCount == clearedChangeCount else { return .superseded }
+            pasteboard.clearContents()
+            guard !previous.items.isEmpty else { return previous.isComplete ? .restoredPrevious : .restoreFailed }
+            return pasteboard.writeObjects(previous.items) && previous.isComplete ? .restoredPrevious : .restoreFailed
+        }
         if snapshot.items.isEmpty {
             // NSPasteboard has no compare-and-swap operation. This ownership check is
             // intentionally adjacent to the destructive call, but another process can
@@ -116,7 +183,7 @@ enum ClipboardWrite {
             to: pasteboard,
             expectedChangeCount: expectedChangeCount,
             failureRecovery: .restorePrevious,
-            using: writer
+            using: writer ?? { pasteboard, items in pasteboard.writeObjects(items) }
         )
     }
 
