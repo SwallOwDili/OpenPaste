@@ -141,6 +141,13 @@ enum SelectionCapturePolicy {
     static func isFileSelection(types: [NSPasteboard.PasteboardType]) -> Bool {
         types.contains { $0 == .fileURL || $0.rawValue == "NSFilenamesPboardType" || $0.rawValue == "com.apple.pasteboard.promised-file-url" }
     }
+    /// A zero-length selected-text range means "nothing selected" only on editable text elements. Other
+    /// elements can report an empty range while text is selected inside them: Telegram (Qt) focuses a message
+    /// row (`AXStaticText`, or the `AXList` around it) that answers with range 0/0 and has no selected-text
+    /// attribute. Those must go on to the copy fallback instead.
+    static func emptyRangeMeansNoSelection(role: String?) -> Bool {
+        ["AXTextField", "AXTextArea", "AXComboBox"].contains(role ?? "")
+    }
     static let chromiumCustomDataType = NSPasteboard.PasteboardType("org.chromium.web-custom-data")
     static let monacoEditorDataType = NSPasteboard.PasteboardType("vscode-editor-data")
     /// Chromium's custom clipboard data: a pickle (UInt32 payload size, UInt32 count, then that many
@@ -195,7 +202,7 @@ extension Controller {
         var range: CFTypeRef?
         if AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute as CFString, &range) == .success, let range, CFGetTypeID(range) == AXValueGetTypeID() {
             var r = CFRange(); AXValueGetValue(range as! AXValue, .cfRange, &r)
-            if r.length == 0 { return (nil, true) }
+            if r.length == 0 { return (nil, SelectionCapturePolicy.emptyRangeMeansNoSelection(role: role as? String)) }
             if AXUIElementCopyParameterizedAttributeValue(focused, kAXStringForRangeParameterizedAttribute as CFString, range, &text) == .success, let s = text as? String { return (s, false) }
         }
         return (nil, false)
