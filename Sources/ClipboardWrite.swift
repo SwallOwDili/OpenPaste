@@ -49,20 +49,28 @@ enum ClipboardWrite {
         guard PasteboardCopyItemFlavorData(board, identifier, type as CFString, &data) == noErr, let data else { return nil }
         return data as Data
     }
-    /// Takes ownership and writes every representation. `clearedChangeCount` is the change count right after
-    /// taking ownership, so a caller can tell a failed write from a concurrent external copy.
+    /// Takes ownership and writes every representation. Returns `.written`, `.superseded` when another owner
+    /// wrote before or during the write, or `.writeFailed` when the pasteboard is still ours (untouched, or
+    /// cleared by us) but the write did not complete.
     @discardableResult
-    static func writeLegacy(_ items: [[LegacyFlavor]], to pasteboard: NSPasteboard, clearedChangeCount: inout Int) -> Bool {
-        guard let board = legacyPasteboard(pasteboard), PasteboardClear(board) == noErr else { return false }
+    static func writeLegacy(_ items: [[LegacyFlavor]], to pasteboard: NSPasteboard, expectedChangeCount: Int? = nil) -> Outcome {
+        // Create and synchronize the reference first so the version check sits next to the destructive clear.
+        guard let board = legacyPasteboard(pasteboard) else { return .writeFailed }
+        let before = pasteboard.changeCount
+        guard expectedChangeCount.map({ before == $0 }) ?? true else { return .superseded }
+        guard PasteboardClear(board) == noErr else { return pasteboard.changeCount == before ? .writeFailed : .superseded }
+        // Our clear advances the count by exactly one; any other value means another owner wrote meanwhile.
+        let owned = before + 1
         PasteboardSynchronize(board)
-        clearedChangeCount = pasteboard.changeCount
         for (index, flavors) in items.enumerated() {
-            guard let identifier = UnsafeMutableRawPointer(bitPattern: index + 1) else { return false }
             for flavor in flavors {
-                guard PasteboardPutItemFlavor(board, identifier, flavor.type as CFString, flavor.data as CFData, PasteboardFlavorFlags(rawValue: 0)) == noErr else { return false }
+                guard let identifier = UnsafeMutableRawPointer(bitPattern: index + 1),
+                      PasteboardPutItemFlavor(board, identifier, flavor.type as CFString, flavor.data as CFData, PasteboardFlavorFlags(rawValue: 0)) == noErr else {
+                    return pasteboard.changeCount == owned ? .writeFailed : .superseded
+                }
             }
         }
-        return true
+        return .written
     }
     enum Outcome: Equatable {
         case written
@@ -109,10 +117,14 @@ enum ClipboardWrite {
                     if requireComplete { return nil }
                 }
             }
-            if item.types.isEmpty {
+            if flavors.isEmpty {
                 complete = false
                 if requireComplete { return nil }
-            } else { items.append(item); legacyItems.append(flavors) }
+            } else {
+                // An item whose every type has an invalid identifier exists only in `legacyItems`.
+                if !item.types.isEmpty { items.append(item) }
+                legacyItems.append(flavors)
+            }
         }
         guard pasteboard.changeCount == changeCount else { return nil }
         return Snapshot(items: items, changeCount: changeCount, isComplete: complete, legacyItems: usedLegacy ? legacyItems : nil)
@@ -161,12 +173,17 @@ enum ClipboardWrite {
         guard pasteboard.changeCount == expectedChangeCount else { return .superseded }
         if let legacyItems = snapshot.legacyItems, writer == nil {
             guard let previous = self.snapshot(pasteboard, requireComplete: false) else { return .superseded }
-            guard pasteboard.changeCount == expectedChangeCount else { return .superseded }
-            var clearedChangeCount = expectedChangeCount
-            if writeLegacy(legacyItems, to: pasteboard, clearedChangeCount: &clearedChangeCount) { return .written }
-            // Same rule as `attempt`: a count other than our own clear's means another owner wrote meanwhile.
-            guard pasteboard.changeCount == clearedChangeCount else { return .superseded }
-            pasteboard.clearContents()
+            let outcome = writeLegacy(legacyItems, to: pasteboard, expectedChangeCount: expectedChangeCount)
+            // `.writeFailed` means the board is still ours; anything else is final.
+            guard outcome == .writeFailed else { return outcome }
+            var clearedChangeCount = pasteboard.clearContents()
+            if !snapshot.items.isEmpty {
+                // Put the original back through NSPasteboard: it loses only the invalid-identifier types, which
+                // is better than leaving the temporary selection. Still reported as a failed restoration.
+                if pasteboard.writeObjects(snapshot.items) { return .restoreFailed }
+                guard pasteboard.changeCount == clearedChangeCount else { return .superseded }
+                clearedChangeCount = pasteboard.clearContents()
+            }
             guard !previous.items.isEmpty else { return previous.isComplete ? .restoredPrevious : .restoreFailed }
             return pasteboard.writeObjects(previous.items) && previous.isComplete ? .restoredPrevious : .restoreFailed
         }
