@@ -57,6 +57,87 @@ func runCaptureBoundaryTests() {
 
     let pasteboard = NSPasteboard.withUniqueName()
     defer { pasteboard.releaseGlobally() }
+    do {
+        // Issue #42: feedback sounds. Off by default; the copy sound marks "saved to history".
+        let soundStore = Store(ephemeral: true)
+        let soundBoard = NSPasteboard.withUniqueName()
+        defer { soundBoard.releaseGlobally() }
+        var played: [ClipboardSound] = []
+        soundStore.soundPlayer = { played.append($0) }
+        let soundSource = ClipboardCaptureSource(name: "Sound Fixture", bundleID: "example.sound.allowed")
+        soundBoard.clearContents(); soundBoard.setString("sound off", forType: .string)
+        soundStore.capture(pasteboard: soundBoard, sourceOverride: soundSource)
+        soundStore.playClipboardSound(.paste)
+        check(soundStore.archive.clips.count == 1 && !soundStore.clipboardSounds && played.isEmpty, "clipboard sounds are off by default")
+        soundStore.clipboardSounds = true
+        soundBoard.clearContents(); soundBoard.setString("sound on", forType: .string)
+        soundStore.capture(pasteboard: soundBoard, sourceOverride: soundSource)
+        check(soundStore.archive.clips.count == 2 && played == [.copy], "an observed copy saved to history plays the copy sound once")
+        soundStore.capture(force: true, pasteboard: soundBoard, sourceOverride: soundSource)
+        soundStore.capture(pasteboard: soundBoard, sourceOverride: soundSource)
+        check(played == [.copy], "re-reading the unchanged clipboard plays nothing")
+        soundBoard.clearContents(); soundBoard.setString("sound before the next poll", forType: .string)
+        soundStore.capture(force: true, pasteboard: soundBoard, sourceOverride: soundSource)
+        soundStore.capture(pasteboard: soundBoard, sourceOverride: soundSource)
+        check(soundStore.archive.clips.count == 3 && played == [.copy, .copy], "a new copy first seen by the forced read on showing the shelf plays once")
+        played = [.copy]
+        soundStore.ignored = "example.sound.ignored"
+        soundBoard.clearContents(); soundBoard.setString("sound ignored", forType: .string)
+        soundStore.capture(pasteboard: soundBoard, sourceOverride: ClipboardCaptureSource(name: "Ignored Sound Fixture", bundleID: "example.sound.ignored"))
+        check(soundStore.archive.clips.count == 3 && played == [.copy], "a copy that is not saved plays nothing")
+        soundBoard.clearContents(); soundBoard.setString("sound on", forType: .string)
+        soundStore.capture(pasteboard: soundBoard, sourceOverride: soundSource)
+        check(soundStore.archive.clips.count == 3 && played == [.copy, .copy], "copying content already in history plays the copy sound")
+        soundStore.playClipboardSound(.paste)
+        check(played == [.copy, .copy, .paste], "pasting plays the paste sound when enabled")
+        let resources = FileManager.default.temporaryDirectory.appendingPathComponent("openpaste-sound-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: resources) }
+        FileManager.default.createFile(atPath: resources.appendingPathComponent("Copy.aiff").path, contents: Data([0]))
+        check(ClipboardSound.copy.bundledURL(resourceDirectory: resources)?.lastPathComponent == "Copy.aiff" && ClipboardSound.paste.bundledURL(resourceDirectory: resources) == nil && ClipboardSound.copy.bundledURL(resourceDirectory: nil) == nil, "a bundled sound is used only when its file exists; otherwise the system sound is the fallback")
+        // User-imported replacement sounds.
+        func wav(seconds: Double) -> Data {
+            let rate = 8000, frames = Int(Double(rate) * seconds)
+            var data = Data("RIFF".utf8)
+            func le32(_ value: Int) -> Data { withUnsafeBytes(of: UInt32(value).littleEndian) { Data($0) } }
+            func le16(_ value: Int) -> Data { withUnsafeBytes(of: UInt16(value).littleEndian) { Data($0) } }
+            data.append(le32(36 + frames * 2)); data.append(Data("WAVEfmt ".utf8)); data.append(le32(16))
+            data.append(le16(1)); data.append(le16(1)); data.append(le32(rate)); data.append(le32(rate * 2))
+            data.append(le16(2)); data.append(le16(16))
+            data.append(Data("data".utf8)); data.append(le32(frames * 2)); data.append(Data(count: frames * 2))
+            return data
+        }
+        let sources = resources.appendingPathComponent("sources"), custom = resources.appendingPathComponent("custom")
+        try? FileManager.default.createDirectory(at: sources, withIntermediateDirectories: true)
+        let short = sources.appendingPathComponent("My Short.WAV"), long = sources.appendingPathComponent("long.wav"), text = sources.appendingPathComponent("notes.wav"), second = sources.appendingPathComponent("second.wav")
+        try? wav(seconds: 0.2).write(to: short); try? wav(seconds: 6).write(to: long); try? Data("not audio".utf8).write(to: text); try? wav(seconds: 0.4).write(to: second)
+        check(ClipboardSound.copy.customURL(in: custom) == nil && ClipboardSound.copy.customURL(in: nil) == nil, "no replacement sound exists before an import")
+        let tooLong: Result<URL, ClipboardSound.ImportError> = ClipboardSound.copy.importCustom(from: long, into: custom)
+        let notAudio: Result<URL, ClipboardSound.ImportError> = ClipboardSound.copy.importCustom(from: text, into: custom)
+        let missing: Result<URL, ClipboardSound.ImportError> = ClipboardSound.copy.importCustom(from: sources.appendingPathComponent("missing.wav"), into: custom)
+        let nothingLeft: Bool = ClipboardSound.copy.customURL(in: custom) == nil
+        check(tooLong == .failure(.tooLong) && notAudio == .failure(.unreadable) && missing == .failure(.unreadable) && nothingLeft, "too long, non-audio and missing files are rejected and leave nothing behind")
+        let imported: URL? = try? ClipboardSound.copy.importCustom(from: short, into: custom).get()
+        let onlyCopy: Bool = ClipboardSound.copy.customURL(in: custom) == imported && ClipboardSound.paste.customURL(in: custom) == nil
+        check(imported?.lastPathComponent == "Copy.wav" && onlyCopy && FileManager.default.fileExists(atPath: short.path), "a valid audio file is copied in for that sound only and the original stays")
+        let rejectedAgain: Result<URL, ClipboardSound.ImportError> = ClipboardSound.copy.importCustom(from: long, into: custom)
+        let keptData: Data? = try? Data(contentsOf: custom.appendingPathComponent("Copy.wav"))
+        check(rejectedAgain == .failure(.tooLong) && keptData == wav(seconds: 0.2), "a rejected import keeps the earlier replacement")
+        _ = ClipboardSound.copy.importCustom(from: second, into: custom)
+        let names: [String]? = try? FileManager.default.contentsOfDirectory(atPath: custom.path)
+        let replacedData: Data? = try? Data(contentsOf: custom.appendingPathComponent("Copy.wav"))
+        check(names == ["Copy.wav"] && replacedData == wav(seconds: 0.4), "a second import replaces the first and leaves no staging file")
+        let aiffSource: URL = sources.appendingPathComponent("third.aiff")
+        try? FileManager.default.copyItem(at: short, to: aiffSource)
+        let otherExtension: URL? = try? ClipboardSound.copy.importCustom(from: aiffSource, into: custom).get()
+        let namesAfter: [String]? = try? FileManager.default.contentsOfDirectory(atPath: custom.path)
+        check(otherExtension?.lastPathComponent == "Copy.aiff" && namesAfter == ["Copy.aiff"], "an import under another extension replaces the earlier file once the new one is in place")
+        ClipboardSound.copy.removeCustom(in: custom)
+        check(ClipboardSound.copy.customURL(in: custom) == nil, "restoring the default removes the replacement")
+        soundStore.clipboardSounds = false
+        soundStore.playClipboardSound(.copy, force: true)
+        check(played == [.copy, .copy, .paste, .copy] && soundStore.soundDirectory == nil, "the settings preview plays even while the switch is off")
+    }
     let store = Store(ephemeral: true)
     let ignored = ClipboardCaptureSource(name: "Ignored Fixture", bundleID: "example.capture.ignored")
     let allowed = ClipboardCaptureSource(name: "Allowed Fixture", bundleID: "example.capture.allowed")

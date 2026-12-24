@@ -31,6 +31,10 @@ dsymutil build/OpenPaste.app/Contents/MacOS/OpenPaste -o build/OpenPaste.app.dSY
 strip -x build/OpenPaste.app/Contents/MacOS/OpenPaste
 
 cp LICENSE NOTICE LICENSE.zh-CN.txt NOTICE.zh-CN.txt build/OpenPaste.app/Contents/Resources/
+# Without a bundled file the application falls back to a system sound.
+for sound in Copy Paste; do
+    if [[ -f "Assets/Sounds/$sound.aiff" ]]; then cp "Assets/Sounds/$sound.aiff" build/OpenPaste.app/Contents/Resources/; fi
+done
 firebase_bundle_config="build/OpenPaste.app/Contents/Resources/GoogleService-Info.plist"
 if [[ -f Assets/GoogleService-Info.plist ]]; then
     cp Assets/GoogleService-Info.plist "$firebase_bundle_config"

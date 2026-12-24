@@ -1025,7 +1025,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPop
             let sent = PasteShortcut.send(
                 makeEvent: { CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: $0) },
                 post: { $0.post(tap: .cghidEventTap) },
-                didSend: { UsageAnalytics.shared.record(.contentPasted) })
+                didSend: { UsageAnalytics.shared.record(.contentPasted); self.store.playClipboardSound(.paste) })
             if !sent { self.showToast("已复制，请按 ⌘V 粘贴") }
         }
     }

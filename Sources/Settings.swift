@@ -281,6 +281,18 @@ struct SettingsPageView: View {
                 Divider()
                 HStack { Text("保留时间"); Spacer(); Picker("保留时间", selection: $store.retentionDays) { Text("永久").tag(0); Text("1 天").tag(1); Text("1 周").tag(7); Text("1 月").tag(30); Text("1 年").tag(365) }.labelsHidden().frame(width: 150) }
                 note("收藏内容不受条数与时间限制。当前容量上限 \(store.storageLimitMB) MB；单条超过 20 MB 时跳过。")
+                Divider()
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("复制与粘贴提示音")
+                        note("复制的内容存入历史、以及从 OpenPaste 粘贴时播放一声短提示音。")
+                    }
+                    Spacer()
+                    Toggle("复制与粘贴提示音", isOn: $store.clipboardSounds).labelsHidden().toggleStyle(.switch)
+                }
+                ClipboardSoundRow(store: store, sound: .copy, title: "复制音效")
+                ClipboardSoundRow(store: store, sound: .paste, title: "粘贴音效")
+                note("可换成自己的音频文件（不超过 5 秒、5 MB），文件会复制到本机，不随历史同步。")
             }
             group("内容预览") {
                 HStack { Text("加载网页与地图预览"); Spacer(); Toggle("加载网页与地图预览", isOn: $store.networkPreviews).labelsHidden().toggleStyle(.switch) }
