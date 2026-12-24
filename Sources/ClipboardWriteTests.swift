@@ -239,8 +239,7 @@ func runClipboardWriteTests() {
         (qqRich, Data([6, 7, 8])),
         ("com.trolltech.anymime.x-application-mimetype-xwechat", Data("xwechat".utf8)),
     ], [("public.utf8-plain-text", Data("second item".utf8)), (qqRich, Data([9]))]]
-    var fixtureCount = 0
-    check(ClipboardWrite.writeLegacy(wechatFixture, to: pasteboard, clearedChangeCount: &fixtureCount), "fixture writes representations with invalid type identifiers")
+    check(ClipboardWrite.writeLegacy(wechatFixture, to: pasteboard) == .written, "fixture writes representations with invalid type identifiers")
     let invalidTypes = [NSPasteboard.PasteboardType(wechatRich), NSPasteboard.PasteboardType(qqRich)]
     check(invalidTypes.allSatisfy(ClipboardWrite.isInvalidTypeIdentifier) && !ClipboardWrite.isInvalidTypeIdentifier(NSPasteboard.PasteboardType("com.trolltech.anymime.text--plain")) && !ClipboardWrite.isInvalidTypeIdentifier(.string), "only identifiers outside the uniform type identifier alphabet count as invalid")
     let wechatItems = pasteboard.pasteboardItems ?? []
@@ -263,6 +262,21 @@ func runClipboardWriteTests() {
     pasteboard.clearContents()
     pasteboard.setString("newer external copy", forType: textType)
     check(ClipboardWrite.restore(wechatSnapshot, to: pasteboard, expectedChangeCount: staleLegacyCount) == .superseded && pasteboard.string(forType: textType) == "newer external copy", "stale restoration with invalid type identifiers does not overwrite newer content")
+    // The legacy write checks the expected version right before taking ownership.
+    let countBeforeStaleLegacyWrite = pasteboard.changeCount
+    check(ClipboardWrite.writeLegacy(wechatFixture, to: pasteboard, expectedChangeCount: countBeforeStaleLegacyWrite - 1) == .superseded && pasteboard.changeCount == countBeforeStaleLegacyWrite && pasteboard.string(forType: textType) == "newer external copy", "legacy write with a stale expected version leaves the clipboard untouched")
+    check(ClipboardWrite.writeLegacy(wechatFixture, to: pasteboard, expectedChangeCount: countBeforeStaleLegacyWrite) == .written && pasteboard.changeCount == countBeforeStaleLegacyWrite + 1, "legacy write takes ownership with exactly one version step")
+    // An item whose every type has an invalid identifier is still part of a complete snapshot.
+    let onlyInvalidFixture: [[ClipboardWrite.LegacyFlavor]] = [[("public.utf8-plain-text", Data("text item".utf8))], [(wechatRich, Data([4, 2])), (qqRich, Data([7]))]]
+    check(ClipboardWrite.writeLegacy(onlyInvalidFixture, to: pasteboard) == .written, "fixture writes an item with only invalid type identifiers")
+    guard let onlyInvalidSnapshot = ClipboardWrite.snapshot(pasteboard) else { print("FAIL: complete snapshot accepts an item with only invalid type identifiers"); exit(1) }
+    check(true, "complete snapshot accepts an item with only invalid type identifiers")
+    pasteboard.clearContents()
+    pasteboard.setString("temporary selection", forType: textType)
+    check(ClipboardWrite.restore(onlyInvalidSnapshot, to: pasteboard, expectedChangeCount: pasteboard.changeCount) == .written, "snapshot with an invalid-only item restores")
+    check((pasteboard.pasteboardItems ?? []).count == 2 && onlyInvalidFixture.enumerated().allSatisfy { index, flavors in
+        flavors.allSatisfy { ClipboardWrite.legacyData(pasteboard, itemIndex: index, itemCount: 2, type: $0.type) == $0.data }
+    }, "invalid-only item is restored byte for byte in its original position")
     // An unreadable representation with a valid identifier still makes a complete snapshot fail.
     let stillUnreadable = item([(textType.rawValue, Data("readable".utf8))])
     stillUnreadable.setDataProvider(missingProvider, forTypes: [unreadableType])
