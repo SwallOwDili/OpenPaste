@@ -85,7 +85,8 @@ struct ClipboardCaptureSource: Equatable {
 private final class PendingImageCapture {
     var clip: Clip?
     let preserveExisting: Bool
-    init(preserveExisting: Bool) { self.preserveExisting = preserveExisting }
+    let newlyObserved: Bool
+    init(preserveExisting: Bool, newlyObserved: Bool) { self.preserveExisting = preserveExisting; self.newlyObserved = newlyObserved }
 }
 
 private final class SaveGeneration {
@@ -214,6 +215,19 @@ final class Store: ObservableObject {
     @Published var networkPreviews: Bool { didSet { if usePreferences { configurationDefaults?.set(networkPreviews, forKey: "networkPreviews") }; LinkPreviewCache.shared.enabled = networkPreviews } }
     /// Dock-style magnification of the selected card while the arrow keys are used. Off unless the user turns it on.
     @Published var arrowKeyMagnification: Bool { didSet { if usePreferences { configurationDefaults?.set(arrowKeyMagnification, forKey: "arrowKeyMagnification") } } }
+    /// Off by default: a short sound when a copy is saved to history and when OpenPaste pastes.
+    @Published var clipboardSounds: Bool { didSet { if usePreferences { configurationDefaults?.set(clipboardSounds, forKey: "clipboardSounds") } } }
+    /// Where a user's replacement sounds are kept; local to this Mac. Nil for throwaway stores.
+    lazy var soundDirectory: URL? = ephemeral ? nil : DataDirectory.defaultRoot.appendingPathComponent("Sounds", isDirectory: true)
+    /// Bumped when a replacement sound is imported or removed, so the settings rows refresh.
+    @Published var soundRevision = 0
+    /// Replaces real playback in tests.
+    var soundPlayer: ((ClipboardSound) -> Void)?
+    /// `force` plays regardless of the switch: the settings preview.
+    func playClipboardSound(_ sound: ClipboardSound, force: Bool = false) {
+        guard clipboardSounds || force else { return }
+        if let soundPlayer { soundPlayer(sound) } else { sound.play(customDirectory: soundDirectory) }
+    }
     @Published var indexingImages = false
     @Published var ocrProgress = ""
     var draggingIDs: [UUID] = []
@@ -296,6 +310,7 @@ final class Store: ObservableObject {
         shelfShortcuts = ShelfShortcuts.load(from: configurationDefaults)
         networkPreviews = configurationDefaults?.object(forKey: "networkPreviews") as? Bool ?? true
         arrowKeyMagnification = configurationDefaults?.object(forKey: "arrowKeyMagnification") as? Bool ?? false
+        clipboardSounds = configurationDefaults?.object(forKey: "clipboardSounds") as? Bool ?? false
         retentionDays = configurationDefaults?.integer(forKey: "retentionDays") ?? 0
         limit = configurationDefaults?.object(forKey: "historyLimit") as? Int ?? 1000
         ignored = configurationDefaults?.string(forKey: "ignoredApps") ?? "com.1password.1password\ncom.agilebits.onepassword7\ncom.bitwarden.desktop\ncom.apple.Passwords"
@@ -980,7 +995,7 @@ final class Store: ObservableObject {
         if force, observedChange == change, pendingImages[captureGeneration] != nil { return }
         if force, observedChange == change, let id = currentClipID, archive.clips.contains(where: { $0.id == id }) { return }
         change = observedChange
-        captureContents(pb, source: source.name, sourceID: source.bundleID, backgroundImages: true, preserveExisting: force)
+        captureContents(pb, source: source.name, sourceID: source.bundleID, backgroundImages: true, preserveExisting: force, newlyObserved: changed)
     }
     private func captureSource(for pasteboard: NSPasteboard, changeCount: Int, changed: Bool, override: ClipboardCaptureSource?) -> ClipboardCaptureSource {
         if let source = observedCaptureSources[pasteboard.name]?[changeCount] { return source }
@@ -1004,7 +1019,9 @@ final class Store: ObservableObject {
         }
         change = restoredChangeCount
     }
-    func captureContents(_ pb: NSPasteboard, source: String, sourceID: String, backgroundImages: Bool = false, preserveExisting: Bool = false) {
+    func captureContents(_ pb: NSPasteboard, source: String, sourceID: String, backgroundImages: Bool = false, preserveExisting: Bool = false, newlyObserved: Bool? = nil) {
+        // Whether this is a clipboard change seen for the first time, as opposed to a re-read of the same one.
+        let newlyObserved = newlyObserved ?? !preserveExisting
         guard !paused else { return }
         captureGeneration += 1
         let generation = captureGeneration
@@ -1035,13 +1052,13 @@ final class Store: ObservableObject {
                 }
                 if backgroundImages {
                     captureNotice = "正在保存图片到历史…"
-                    let job = PendingImageCapture(preserveExisting: preserveExisting)
+                    let job = PendingImageCapture(preserveExisting: preserveExisting, newlyObserved: newlyObserved)
                     pendingImages[generation] = job
                     captureQueue.async { [weak self] in
                         job.clip = makeClip()
                         DispatchQueue.main.async { self?.finishPendingImage(generation) }
                     }
-                } else { finishCapture(makeClip(), preserveExisting: preserveExisting, generation: generation) }
+                } else { finishCapture(makeClip(), preserveExisting: preserveExisting, newlyObserved: newlyObserved, generation: generation) }
                 return
             }
         }
@@ -1063,17 +1080,21 @@ final class Store: ObservableObject {
         let isColor = CapturedColor.parse(text) != nil
         let kind = !files.isEmpty ? "文件" : (isImage ? "图片" : (isLink ? "链接" : (isColor ? "颜色" : "文字")))
         let title = !files.isEmpty ? files.map(\.lastPathComponent).joined(separator: ", ") : (isImage ? "复制的图片" : String(text.split(separator: "\n").first.map(String.init)?.prefix(100) ?? "内容"))
-        finishCapture(Clip(source: source, sourceID: sourceID, kind: kind, title: title, text: files.isEmpty ? text : files.map(\.path).joined(separator: "\n"), parts: parts), preserveExisting: preserveExisting, generation: generation)
+        finishCapture(Clip(source: source, sourceID: sourceID, kind: kind, title: title, text: files.isEmpty ? text : files.map(\.path).joined(separator: "\n"), parts: parts), preserveExisting: preserveExisting, newlyObserved: newlyObserved, generation: generation)
     }
     private func finishPendingImage(_ generation: Int) {
         guard let job = pendingImages.removeValue(forKey: generation) else { return }
-        finishCapture(job.clip, preserveExisting: job.preserveExisting, generation: generation)
+        finishCapture(job.clip, preserveExisting: job.preserveExisting, newlyObserved: job.newlyObserved, generation: generation)
     }
-    private func finishCapture(_ clip: Clip?, preserveExisting: Bool, generation: Int) {
+    private func finishCapture(_ clip: Clip?, preserveExisting: Bool, newlyObserved: Bool, generation: Int) {
         guard !paused else { return }
         guard let clip = clip else { if generation == captureGeneration { captureNotice = "图片无法读取或压缩后超过 20 MB，未保存到历史" }; return }
         let id = ingest(clip, preserveExisting: preserveExisting)
         if generation == captureGeneration { currentClipID = id; captureNotice = id == nil ? "历史容量已满，未保存当前内容" : "" }
+        // Only a newly observed copy that reached the history: not a re-read of the unchanged clipboard at launch
+        // or on showing the shelf, and nothing that was skipped or rejected. A forced read that finds a new
+        // change (the shelf opened before the next poll) still counts.
+        if id != nil, newlyObserved { playClipboardSound(.copy) }
     }
     @discardableResult func ingest(_ clip: Clip, preserveExisting: Bool = false) -> UUID? {
         guard canRecordHistory else { return nil }
